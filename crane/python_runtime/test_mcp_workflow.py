@@ -263,6 +263,31 @@ class ToolEvidenceTests(unittest.TestCase):
         self.assertEqual(state.tool_calls[0].server_id, "probe")
         self.assertEqual(state.tool_calls[0].status, "succeeded")
 
+    def test_blocked_tool_records_exact_mcp_approval_scope(self) -> None:
+        state, step = self._state_with_step()
+        invocation = {
+            "invocation_id": "blocked-inv-1",
+            "server_id": "builtin",
+            "tool_name": "fetch_url",
+            "arguments": {"url": "https://example.com", "max_bytes": 20000},
+            "status": "blocked",
+            "policy_decision": "approval_required",
+            "error": "This tool requires explicit approval for this exact action",
+        }
+        with mock.patch.object(workflow_engine, "_event"):
+            workflow_engine._record_pending_mcp_approval(state, step, _InvocationManager([invocation]))
+
+        expected = action_fingerprint(
+            state.task_id, "builtin", "fetch_url", invocation["arguments"]
+        )
+        pending = state.generation["pending_approval"]
+        self.assertEqual(pending["scope"], expected)
+        self.assertEqual(pending["digest"], expected)
+        self.assertEqual(pending["action"], "mcp_tool")
+        self.assertEqual(pending["server_id"], "builtin")
+        self.assertEqual(pending["tool_name"], "fetch_url")
+        self.assertEqual(pending["invocation_id"], "blocked-inv-1")
+
     def test_failed_and_blocked_observations_are_not_evaluated_as_success(self) -> None:
         state, step = self._state_with_step()
         failed_output = {

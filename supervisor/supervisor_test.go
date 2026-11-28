@@ -329,6 +329,81 @@ func TestMCPSubmissionContextAndToolResultPersistence(t *testing.T) {
 	}
 }
 
+func TestBlockedMCPActionIsApprovableAndGrantIsConsumedOnce(t *testing.T) {
+	s, store := newHelperSupervisor(t, "approval-wait")
+	taskID := "mcp-approval-task"
+	arguments := map[string]any{"url": "https://example.com/docs"}
+	fingerprint := persistence.ApprovalFingerprint(taskID, "crane-builtin", "fetch_url", arguments)
+	if _, err := store.CreateTask(taskID, "waiting_approval", "fetch the documented page"); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := json.Marshal(map[string]any{
+		"task_id":          taskID,
+		"state":            "waiting_for_approval",
+		"execution_status": "waiting_for_approval",
+		"generation": map[string]any{
+			"pending_approval": map[string]any{
+				"scope":  fingerprint,
+				"digest": fingerprint,
+				"action": "mcp_tool",
+				"reason": "Approve exact MCP action crane-builtin.fetch_url",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveTaskState(taskID, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	blocked := []byte(`{"version":"0.1.0","type":"tool_result","task_id":"mcp-approval-task","invocation_id":"inv-blocked-1","server_id":"crane-builtin","server_name":"Built-in","tool_name":"fetch_url","arguments":{"url":"https://example.com/docs"},"result":{},"error":"This tool requires explicit approval for this exact action","policy_decision":"approval_required","duration_ms":3,"status":"blocked"}`)
+	if s.handleProtocolFrame(taskID, &runningTask{id: taskID, done: make(chan struct{})}, blocked) {
+		t.Fatal("blocked tool_result frame ended the task")
+	}
+	approval, err := store.GetApprovalByFingerprint(fingerprint)
+	if err != nil {
+		t.Fatalf("blocked action did not create an approval request: %v", err)
+	}
+	if approval.Status != "pending" || approval.TaskID != taskID {
+		t.Fatalf("approval request = %#v", approval)
+	}
+
+	if _, err := s.ApproveTask(taskID, true, fingerprint+"-wrong"); err == nil {
+		t.Fatal("approval with a different exact scope must be rejected")
+	}
+	if _, err := s.ApproveTask(taskID, true, fingerprint); err != nil {
+		t.Fatalf("ApproveTask() = %v", err)
+	}
+	waitForStatus(t, store, taskID, "running")
+
+	_, grants, err := s.mcpSubmissionContext(taskID)
+	if err != nil || len(grants) != 1 || grants[0] != fingerprint {
+		t.Fatalf("MCP grants after approval = %#v, %v", grants, err)
+	}
+	approved, err := store.GetApprovalRequest(approval.ID)
+	if err != nil || approved.Status != "granted" {
+		t.Fatalf("approval decision = %#v, %v", approved, err)
+	}
+
+	authorized := []byte(`{"version":"0.1.0","type":"tool_result","task_id":"mcp-approval-task","invocation_id":"inv-authorized-1","server_id":"crane-builtin","server_name":"Built-in","tool_name":"fetch_url","arguments":{"url":"https://example.com/docs"},"result":{"text":"page body"},"policy_decision":"approval_required","duration_ms":7,"status":"succeeded"}`)
+	if s.handleProtocolFrame(taskID, &runningTask{id: taskID, done: make(chan struct{})}, authorized) {
+		t.Fatal("authorized tool_result frame ended the task")
+	}
+	consumed, err := store.GetApprovalRequest(approval.ID)
+	if err != nil || consumed.Status != "consumed" {
+		t.Fatalf("approval grant was not consumed after one attempt: %#v, %v", consumed, err)
+	}
+	_, grants, err = s.mcpSubmissionContext(taskID)
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("consumed approval is still active: %#v, %v", grants, err)
+	}
+}
+
 // TestVersion verifies the Version() function returns the expected version string.
 func TestVersion(t *testing.T) {
 	ver := Version()

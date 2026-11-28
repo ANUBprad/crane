@@ -461,6 +461,45 @@ def _merge_tool_call_records(
         seen.add(invocation_id)
 
 
+def _record_pending_mcp_approval(
+    state: WorkflowState,
+    step: PlanStep,
+    manager: Optional[MCPManager],
+) -> None:
+    """Persist the exact MCP action that policy blocked for explicit approval."""
+    invocations = manager.invocations() if manager is not None else []
+    for invocation in reversed(invocations):
+        if str(invocation.get("status") or "").lower() != "blocked":
+            continue
+        policy = str(invocation.get("policy_decision") or "")
+        error = str(invocation.get("error") or "").lower()
+        if policy != "approval_required" and "approval" not in error:
+            continue
+        server_id = str(invocation.get("server_id") or "")
+        tool_name = str(invocation.get("tool_name") or "")
+        arguments = invocation.get("arguments") if isinstance(invocation.get("arguments"), dict) else {}
+        scope = action_fingerprint(state.task_id, server_id, tool_name, arguments)
+        _set_pending_approval(
+            state,
+            scope,
+            scope,
+            "mcp_tool",
+            reason=f"Approve exact MCP action {server_id}.{tool_name}",
+            step_id=step.step_id,
+            server_id=server_id,
+            tool_name=tool_name,
+            arguments=redact(arguments),
+            invocation_id=str(invocation.get("invocation_id") or ""),
+        )
+        _event(state.task_id, "approval_required", {
+            "step_id": step.step_id,
+            "scope": scope,
+            "server_id": server_id,
+            "tool_name": tool_name,
+        })
+        return
+
+
 def _risk_for_tools(tool_names: List[str], tools_by_name: Dict[str, Dict[str, Any]]) -> Tuple[str, bool]:
     risk = "low"
     approval = False
@@ -960,6 +999,13 @@ async def node_normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
                 s.status = "pending"
         if state.execution_status in _WAITING_STATUSES:
             state.failure_reason = None
+        pending = state.generation.get("pending_approval")
+        if isinstance(pending, dict) and pending.get("action") == "mcp_tool":
+            scope = str(pending.get("scope") or "")
+            if scope and scope in (state.granted_approvals or []):
+                # The exact fingerprint grant is now durable on this resumed
+                # execution. Do not keep advertising a pending approval.
+                state.generation.pop("pending_approval", None)
 
     state.state = TaskState.RUNNING
     state.execution_status = ExecutionStatus.RUNNING.value
@@ -2399,6 +2445,7 @@ async def node_execute_step(raw: Dict[str, Any]) -> Dict[str, Any]:
             state.persistent_state["last_model_output"] = out
             _event(state.task_id, "provider_result", {"step_id": step.step_id, "provider": out.get("provider"), "model": out.get("model")})
             _merge_tool_call_records(state, step.step_id, out, manager)
+            _record_pending_mcp_approval(state, step, manager)
             # If model output reports blocked/approval, surface it.
             if isinstance(out, dict) and out.get("error") == "approval_required":
                 state.execution_status = ExecutionStatus.WAITING_FOR_APPROVAL.value

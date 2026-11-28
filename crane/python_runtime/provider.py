@@ -618,6 +618,75 @@ def _parse_tool_arguments(value: Any) -> Dict[str, Any]:
     raise ValueError("tool arguments must be an object")
 
 
+def _tool_json_schema(tool: Any) -> Optional[Dict[str, Any]]:
+    """Read the JSON schema exposed by a LangChain tool, if available."""
+    schema_object = getattr(tool, "args_schema", None)
+    if schema_object is None:
+        return None
+    for method_name in ("model_json_schema", "schema"):
+        method = getattr(schema_object, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            schema = method()
+        except Exception:  # noqa: BLE001 - schema introspection is best-effort
+            continue
+        if isinstance(schema, dict):
+            return schema
+    return None
+
+
+def _coerce_schema_value(value: Any, schema: Dict[str, Any]) -> Any:
+    """Convert a JSON string into the declared primitive type when unambiguous."""
+    declared = schema.get("type")
+    if isinstance(declared, list):
+        candidates = [item for item in declared if item != "null"]
+        declared = candidates[0] if len(candidates) == 1 else None
+    if not isinstance(value, str) or not declared:
+        return value
+    text = value.strip()
+    try:
+        if declared == "integer":
+            parsed = int(text, 10)
+            return parsed if isinstance(parsed, int) and not isinstance(parsed, bool) else value
+        if declared == "number":
+            parsed = float(text)
+            return parsed if math.isfinite(parsed) else value
+        if declared == "boolean":
+            lowered = text.lower()
+            if lowered in {"true", "false"}:
+                return lowered == "true"
+            return value
+        if declared in {"array", "object"}:
+            parsed = json.loads(text)
+            if (declared == "array" and isinstance(parsed, list)) or (declared == "object" and isinstance(parsed, dict)):
+                return parsed
+    except (TypeError, ValueError):
+        return value
+    return value
+
+
+def _coerce_tool_arguments(arguments: Dict[str, Any], tool: Any) -> Dict[str, Any]:
+    """Normalize local-model tool arguments to the tool's declared schema.
+
+    Small local models frequently emit JSON values such as ``"3"`` where the
+    tool schema requires an integer. Convert only unambiguous string forms so
+    invalid input still reaches schema validation and is reported as a failure.
+    """
+    schema = _tool_json_schema(tool)
+    if not schema:
+        return dict(arguments)
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return dict(arguments)
+    normalized = dict(arguments)
+    for key, value in normalized.items():
+        property_schema = properties.get(key)
+        if isinstance(property_schema, dict):
+            normalized[key] = _coerce_schema_value(value, property_schema)
+    return normalized
+
+
 def _resolve_tool(name: str, tools: List[Any]) -> Tuple[Any, Optional[str]]:
     """Resolve exact names first, then an unambiguous unprefixed raw name."""
     if not name:
@@ -743,7 +812,9 @@ async def _invoke_ollama_with_tools(
             # malformed/serialized args through to the execution parser instead.
             message_args: Dict[str, Any] = {}
             try:
-                message_args = _parse_tool_arguments(call.get("args"))
+                parsed_args = _parse_tool_arguments(call.get("args"))
+                resolved_tool, _ = _resolve_tool(str(call.get("name") or ""), tools)
+                message_args = _coerce_tool_arguments(parsed_args, resolved_tool) if resolved_tool is not None else parsed_args
             except (TypeError, ValueError):
                 pass
             message_calls.append({
@@ -791,7 +862,7 @@ async def _invoke_ollama_with_tools(
                 )
                 continue
             try:
-                arguments = _parse_tool_arguments(call.get("args"))
+                arguments = _coerce_tool_arguments(_parse_tool_arguments(call.get("args")), tool)
             except (TypeError, ValueError) as exc:
                 error_text = str(exc)
                 convo.append(ToolMessage(content=error_text, tool_call_id=call_id, status="error"))

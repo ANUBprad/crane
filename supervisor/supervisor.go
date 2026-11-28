@@ -3,6 +3,7 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -403,6 +404,100 @@ func (s *Supervisor) CancelTask(id string) (persistence.TaskRecord, error) {
 	return s.store.GetTaskRecord(id)
 }
 
+func isMCPFingerprintScope(scope string) bool {
+	if len(scope) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(scope)
+	return err == nil
+}
+
+func approvalRequestIDForInvocation(invocationID string) string {
+	id := "approval-" + strings.TrimSpace(invocationID)
+	if len(id) > 128 {
+		id = id[:128]
+	}
+	return id
+}
+
+func toolResultArguments(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return map[string]any{}
+	}
+	if arguments, ok := decoded.(map[string]any); ok {
+		return arguments
+	}
+	return map[string]any{}
+}
+
+// recordMCPApprovalRequest turns a policy-blocked model tool call into a
+// durable exact-action approval request. The workflow checkpoint carries the
+// same fingerprint as its pending scope, so task approval can grant only this
+// precise server, tool and redacted argument set.
+func (s *Supervisor) recordMCPApprovalRequest(taskID string, result *python_protocol.ToolResult) {
+	if result.Status != "blocked" || result.PolicyDecision != "approval_required" {
+		return
+	}
+	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments))
+	if fingerprint == "" {
+		return
+	}
+	request := persistence.ApprovalRequestRecord{
+		ID:          approvalRequestIDForInvocation(result.InvocationID),
+		TaskID:      taskID,
+		ServerID:    result.ServerID,
+		ToolName:    result.ToolName,
+		Arguments:   result.Arguments,
+		Fingerprint: fingerprint,
+	}
+	if err := s.store.CreateApprovalRequest(request); err != nil {
+		s.emitEvent(taskID, "mcp_approval_request_error", map[string]any{"code": "approval_request_not_saved"})
+	}
+}
+
+func (s *Supervisor) consumeGrantForToolResult(taskID string, result *python_protocol.ToolResult) {
+	if result.Status == "blocked" || result.PolicyDecision == "allowed" {
+		return
+	}
+	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments))
+	if fingerprint == "" {
+		return
+	}
+	if err := s.store.ConsumeGrantedApproval(taskID, fingerprint); err != nil {
+		s.emitEvent(taskID, "mcp_approval_consume_error", map[string]any{"code": "approval_grant_not_consumed"})
+	}
+}
+
+// decideMCPApproval links a task-level decision to the exact MCP request it
+// approves. A fingerprint scope is bound to one task and one argument set.
+func (s *Supervisor) decideMCPApproval(taskID, scope, decision string) error {
+	if !isMCPFingerprintScope(scope) {
+		return nil
+	}
+	record, err := s.store.GetApprovalByFingerprint(scope)
+	if errors.Is(err, persistence.ErrApprovalNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.TaskID != taskID {
+		return errors.New("approval scope belongs to another task")
+	}
+	if record.Status == "pending" {
+		_, err := s.store.DecideApprovalRequest(record.ID, decision, "task-approval")
+		return err
+	}
+	if record.Status == decision {
+		return nil
+	}
+	return fmt.Errorf("approval request is %q", record.Status)
+}
+
 // ApproveTask grants an approval scope and resumes a waiting-for-approval task.
 // If approved is false, the task remains terminal/failed with a clear rejection.
 func (s *Supervisor) ApproveTask(id string, approved bool, scope string) (persistence.TaskRecord, error) {
@@ -434,6 +529,13 @@ func (s *Supervisor) ApproveTask(id string, approved bool, scope string) (persis
 	} else if pendingReason != "" {
 		// Keep reason-only approvals informative without inventing a scope.
 		scope = ""
+	}
+	decision := "denied"
+	if approved {
+		decision = "granted"
+	}
+	if err := s.decideMCPApproval(id, scope, decision); err != nil {
+		return record, err
 	}
 	if !approved {
 		s.emitEvent(id, "approval_rejected", map[string]any{"scope": scope})
@@ -1007,6 +1109,8 @@ func (s *Supervisor) handleProtocolFrame(id string, task *runningTask, frame []b
 			s.emitEvent(id, "mcp_result_persistence_error", map[string]any{"code": "tool_result_not_saved"})
 			return false
 		}
+		s.recordMCPApprovalRequest(id, result)
+		s.consumeGrantForToolResult(id, result)
 		s.emitEvent(id, "mcp_tool_result", map[string]any{
 			"invocation_id":   result.InvocationID,
 			"server_id":       result.ServerID,
@@ -1094,6 +1198,14 @@ func (s *Supervisor) finalize(id, status, result, taskError string, checkpoint [
 	}
 	if err := s.store.CompleteTask(id, status, result, taskError); err != nil {
 		return err
+	}
+	// A grant that survived to a terminal task was never needed for an
+	// invocation. Consume it so it cannot authorize a later task or retry.
+	grants, err := s.store.GrantedApprovalFingerprints(id)
+	if err == nil {
+		for _, fingerprint := range grants {
+			_ = s.store.ConsumeGrantedApproval(id, fingerprint)
+		}
 	}
 	if text := s.finalAssistantText(id, result); strings.TrimSpace(text) != "" {
 		s.emitEventWithPersist(id, "assistant.snapshot", map[string]any{"text": text, "partial": false, "status": status}, true)

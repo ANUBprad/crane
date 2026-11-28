@@ -80,11 +80,26 @@ def reset_fake_chat() -> None:
     FakeChatOllama.failure = None
 
 
+class FakeArgsSchema:
+    def __init__(self, schema: Dict[str, Any]) -> None:
+        self.schema = schema
+
+    def model_json_schema(self) -> Dict[str, Any]:
+        return self.schema
+
+
 class FakeTool:
-    def __init__(self, name: str, result: Any = None, error: Optional[Exception] = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        result: Any = None,
+        error: Optional[Exception] = None,
+        args_schema: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.name = name
         self.result = {"ok": True} if result is None else result
         self.error = error
+        self.args_schema = FakeArgsSchema(args_schema) if args_schema is not None else None
         self.calls: List[Dict[str, Any]] = []
 
     async def ainvoke(self, arguments: Dict[str, Any]) -> Any:
@@ -344,6 +359,47 @@ class ProviderToolLoopTests(unittest.TestCase):
         self.assertIn("TOOL_CALL_OK", str(tool_messages[0].content))
         assistant_messages = [message for message in second_messages if isinstance(message, AIMessage)]
         self.assertTrue(any(message.tool_calls for message in assistant_messages))
+
+    def test_string_typed_arguments_are_coerced_to_declared_schema_types(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "max_results": {"type": "integer"},
+                "score": {"type": "number"},
+                "verbose": {"type": "boolean"},
+                "tags": {"type": "array"},
+                "options": {"type": "object"},
+                "query": {"type": "string"},
+            },
+        }
+        tool = FakeTool("probe_tool_probe", {"ok": True}, args_schema=schema)
+        responses = [
+            FakeToolResponse(tool_calls=[{
+                "id": "typed-1",
+                "name": "probe_tool_probe",
+                "args": {
+                    "max_results": "3",
+                    "score": "1.5",
+                    "verbose": "false",
+                    "tags": '["a","b"]',
+                    "options": '{"limit":2}',
+                    "query": "keep me",
+                },
+            }]),
+            FakeToolResponse("Typed result."),
+        ]
+        result, _ = self.run_loop(responses, [tool])
+
+        expected = {
+            "max_results": 3,
+            "score": 1.5,
+            "verbose": False,
+            "tags": ["a", "b"],
+            "options": {"limit": 2},
+            "query": "keep me",
+        }
+        self.assertEqual(tool.calls, [expected])
+        self.assertEqual(result["tool_calls"][0]["arguments"], expected)
 
     def test_unprefixed_tool_name_resolves_to_unique_registered_tool(self) -> None:
         tool = FakeTool("probe_tool_probe", {"invoked": True})
