@@ -44,6 +44,7 @@ func TestHelperRuntime(t *testing.T) {
 		var message struct {
 			Type       string          `json:"type"`
 			TaskID     string          `json:"task_id"`
+			Resume     bool            `json:"resume"`
 			Checkpoint json.RawMessage `json:"checkpoint"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &message) != nil {
@@ -51,6 +52,51 @@ func TestHelperRuntime(t *testing.T) {
 		}
 		switch message.Type {
 		case python_protocol.TypeTaskSubmission:
+			if message.Resume {
+				if mode == "approval-wait" {
+					write(map[string]any{
+						"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskState,
+						"task_id": message.TaskID, "state": "running", "current_step": "resumed_after_approval",
+						"graph_steps": 1, "wall_clock_ms": 1, "cancelled": false,
+						"checkpoint": message.Checkpoint,
+					})
+					continue
+				}
+				if strings.HasPrefix(mode, "crash-") {
+					write(taskStateMessage(message.TaskID, "running", "resumed_after_recovery", false))
+					write(taskResultMessage(message.TaskID, "succeeded", map[string]any{"response": "recovered-result"}, ""))
+					return
+				}
+				write(map[string]any{
+					"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskState,
+					"task_id": message.TaskID, "state": "running", "current_step": "resumed_after_restart",
+					"graph_steps": 1, "wall_clock_ms": 1, "cancelled": false,
+					"checkpoint": message.Checkpoint,
+				})
+				write(map[string]any{
+					"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskEvent,
+					"task_id": message.TaskID, "event_type": "workflow_started",
+					"payload": map[string]any{"provider": "helper"},
+				})
+				write(taskResultMessage(message.TaskID, "succeeded", map[string]any{"response": "helper result"}, ""))
+				return
+			}
+			if strings.HasPrefix(mode, "crash-") {
+				write(crashCheckpointMessage(message.TaskID, mode))
+				write(map[string]any{
+					"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskEvent,
+					"task_id": message.TaskID, "event_type": "operation_pending",
+					"payload": crashPendingOperation(message.TaskID, mode),
+				})
+				if mode != "crash-unconfirmed" && mode != "crash-approval" {
+					write(map[string]any{
+						"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskEvent,
+						"task_id": message.TaskID, "event_type": "operation_completed",
+						"payload": crashCompletedOperation(message.TaskID, mode),
+					})
+				}
+				os.Exit(7)
+			}
 			if mode == "approval-wait" {
 				write(map[string]any{
 					"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskState,
@@ -105,6 +151,111 @@ func taskResultMessage(id, status string, result any, failure string) map[string
 		"result_summary": status, "failure_reason": failure,
 		"graph_steps": 2, "wall_clock_ms": 2, "current_step": status,
 		"checkpoint": map[string]any{"task_id": id, "state": status, "current_step": status},
+	}
+}
+
+func crashOperationKind(mode string) string {
+	switch mode {
+	case "crash-validate", "crash-validation":
+		return "generation_validate"
+	case "crash-repair":
+		return "generation_repair"
+	default:
+		return "mcp_tool"
+	}
+}
+
+func crashOperationStep(mode string) string {
+	switch mode {
+	case "crash-validate", "crash-validation":
+		return "validate_project"
+	case "crash-repair":
+		return "repair_project"
+	default:
+		return "execute_tool"
+	}
+}
+
+func crashPendingOperation(taskID, mode string) map[string]any {
+	if mode == "crash-approval" {
+		return map[string]any{}
+	}
+	kind := crashOperationKind(mode)
+	operation := map[string]any{
+		"operation_id":  "op-" + taskID,
+		"kind":          kind,
+		"step_id":       crashOperationStep(mode),
+		"started_at":    1,
+		"action_digest": "digest-" + taskID,
+	}
+	if kind == "mcp_tool" {
+		operation["invocation_id"] = "inv-" + taskID
+		operation["server_id"] = "builtin"
+		operation["tool_name"] = "web_search"
+	}
+	return operation
+}
+
+func crashCompletedOperation(taskID, mode string) map[string]any {
+	operation := crashPendingOperation(taskID, mode)
+	payload := map[string]any{
+		"operation_id":  operation["operation_id"],
+		"kind":          operation["kind"],
+		"step_id":       operation["step_id"],
+		"action_digest": operation["action_digest"],
+		"status":        "succeeded",
+	}
+	if operation["kind"] == "mcp_tool" {
+		payload["invocation_id"] = operation["invocation_id"]
+		payload["invocation_status"] = "succeeded"
+		payload["tool_call"] = map[string]any{
+			"invocation_id": operation["invocation_id"],
+			"step_id":       operation["step_id"],
+			"server_id":     "builtin",
+			"tool_name":     "web_search",
+			"status":        "succeeded",
+		}
+		payload["last_action_output"] = map[string]any{
+			"step_id": operation["step_id"], "status": "succeeded", "result": "recovered tool evidence",
+		}
+		return payload
+	}
+	payload["generation_updates"] = map[string]any{
+		"status": "validated", "applied": []any{}, "validation_results": []any{},
+	}
+	payload["last_action_output"] = map[string]any{"status": "succeeded", "output": map[string]any{"recovered": true}}
+	return payload
+}
+
+func crashCheckpointMessage(taskID, mode string) map[string]any {
+	checkpoint := map[string]any{
+		"task_id": taskID, "state": "running", "execution_status": "running",
+		"current_step": "executing:" + crashOperationStep(mode), "cancelled": false,
+		"plan": []any{map[string]any{
+			"step_id": crashOperationStep(mode), "status": "running",
+			"description": "evidenced operation", "required_tools": []any{},
+		}},
+		"pending_steps": []any{crashOperationStep(mode)},
+	}
+	if mode == "crash-approval" {
+		checkpoint = map[string]any{
+			"task_id": taskID, "state": "waiting_for_approval",
+			"execution_status": "waiting_for_approval", "current_step": "repair_project",
+			"generation": map[string]any{"pending_approval": map[string]any{
+				"scope":  "generation:repair:" + taskID + ":abc123",
+				"reason": "Approve the interrupted repair",
+			}},
+		}
+	} else {
+		checkpoint["pending_operation"] = crashPendingOperation(taskID, mode)
+		if crashOperationKind(mode) == "mcp_tool" {
+			checkpoint["selected_tool"] = map[string]any{"server_id": "builtin", "tool_name": "web_search"}
+		}
+	}
+	return map[string]any{
+		"version": python_protocol.ProtocolVersion, "type": python_protocol.TypeTaskState,
+		"task_id": taskID, "state": checkpoint["state"], "current_step": checkpoint["current_step"],
+		"graph_steps": 1, "wall_clock_ms": 1, "cancelled": false, "checkpoint": checkpoint,
 	}
 }
 

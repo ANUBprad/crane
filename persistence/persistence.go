@@ -161,6 +161,14 @@ CREATE INDEX IF NOT EXISTS idx_conversation_messages_conv_id ON conversation_mes
 CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
 `
 
+// eventSeqUniqueSchema is applied as migration 5. Historical rows with seq=0
+// predate reliable per-task cursors and are deliberately left untouched; only
+// current sequence values are constrained.
+const eventSeqUniqueSchema = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_task_seq_current
+ON task_events(task_id, seq) WHERE seq > 0;
+`
+
 func migrateTaskEventSequence(db *sql.DB) error {
 	hasSeq, err := sqliteColumnExists(db, "task_events", "seq")
 	if err != nil {
@@ -402,6 +410,17 @@ func NewStore(path string) (*Store, error) {
 			time.Now().UTC().Format(time.RFC3339Nano),
 		); err != nil {
 			return fail(fmt.Errorf("record task event sequence migration: %w", err))
+		}
+	}
+	if version < 5 {
+		if _, err := db.Exec(eventSeqUniqueSchema); err != nil {
+			return fail(fmt.Errorf("apply current task event sequence uniqueness migration: %w", err))
+		}
+		if _, err := db.Exec(
+			"INSERT OR REPLACE INTO schema_migrations (version, description, applied_at) VALUES (5, 'current task event sequence uniqueness', ?)",
+			time.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return fail(fmt.Errorf("record current task event sequence uniqueness migration: %w", err))
 		}
 	}
 	if err := db.Ping(); err != nil {
@@ -818,6 +837,39 @@ func (s *Store) GetTaskEventsAfter(taskID string, after int64, limit int) ([]Tas
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate task events: %w", err)
+	}
+	return events, nil
+}
+
+// ListTaskEventsByType returns persisted events of one type, newest first.
+// Recovery uses this to reconcile an operation intent with durable evidence.
+func (s *Store) ListTaskEventsByType(taskID, eventType string, limit int) ([]TaskEvent, error) {
+	if limit <= 0 || limit > maxEventsPerTask {
+		limit = maxEventsPerTask
+	}
+	rows, err := s.db.Query(`
+		SELECT seq, task_id, timestamp, type, COALESCE(payload, '{}')
+		FROM task_events WHERE task_id = ? AND type = ? ORDER BY seq DESC LIMIT ?`,
+		taskID, eventType, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list task events by type: %w", err)
+	}
+	defer rows.Close()
+	events := make([]TaskEvent, 0)
+	for rows.Next() {
+		var event TaskEvent
+		var payload string
+		if err := rows.Scan(&event.Seq, &event.TaskID, &event.Timestamp, &event.Type, &payload); err != nil {
+			return nil, fmt.Errorf("scan task event by type: %w", err)
+		}
+		event.ID = event.Seq
+		event.EventVersion = EventSchemaVersion
+		event.Payload = json.RawMessage(payload)
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate task events by type: %w", err)
 	}
 	return events, nil
 }

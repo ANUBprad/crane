@@ -170,8 +170,8 @@ func TestLegacyV1DatabaseMigratesWithoutLosingTasksEventsApprovalsOrCheckpoints(
 	}
 	defer store.Close()
 	version, err := store.MigrationVersion()
-	if err != nil || version != 4 {
-		t.Fatalf("MigrationVersion() = %d, %v; want 4", version, err)
+	if err != nil || version != 5 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 5", version, err)
 	}
 	record, err := store.GetTaskRecord("legacy-upgrade-task")
 	if err != nil {
@@ -355,5 +355,74 @@ func TestTaskEventsArePerTaskSequenced(t *testing.T) {
 	}
 	if _, err := store.GetTaskEventsAfter("seq-task", int64(maxEventsPerTask+100), 10); !errors.Is(err, ErrEventCursorExpired) {
 		t.Fatalf("expected future cursor to be rejected, got %v", err)
+	}
+}
+
+func TestCurrentEventSequenceUniquenessMigrationPreservesLegacyZeros(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "event-uniqueness.db")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTask("legacy-seq-task", "succeeded", "input"); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []string{"idx_task_events_task_seq_current", "idx_task_events_task_seq"} {
+		if _, err := store.db.Exec("DROP INDEX IF EXISTS " + index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SetMigrationVersion(4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec("DELETE FROM schema_migrations WHERE version > 4"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := store.db.Exec(
+			"INSERT INTO task_events (task_id, seq, timestamp, type, payload) VALUES (?, 0, ?, ?, ?)",
+			"legacy-seq-task", "2025-01-01T00:00:00Z", "legacy", `{"i":0}`,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = NewStore(path)
+	if err != nil {
+		t.Fatalf("upgrade v4 database: %v", err)
+	}
+	defer store.Close()
+	version, err := store.MigrationVersion()
+	if err != nil || version != 5 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 5", version, err)
+	}
+	var indexes int
+	if err := store.db.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+		"idx_task_events_task_seq_current",
+	).Scan(&indexes); err != nil || indexes != 1 {
+		t.Fatalf("partial unique index missing: count=%d err=%v", indexes, err)
+	}
+	var legacy int
+	if err := store.db.QueryRow(
+		"SELECT COUNT(*) FROM task_events WHERE task_id = ? AND seq = 0", "legacy-seq-task",
+	).Scan(&legacy); err != nil || legacy != 3 {
+		t.Fatalf("legacy seq=0 rows changed: count=%d err=%v", legacy, err)
+	}
+	seq, err := store.AppendTaskEvent("legacy-seq-task", "current", map[string]any{"ok": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != 1 {
+		t.Fatalf("AppendTaskEvent() seq = %d, want 1", seq)
+	}
+	if _, err := store.db.Exec(
+		"INSERT INTO task_events (task_id, seq, timestamp, type, payload) VALUES (?, 1, ?, ?, ?)",
+		"legacy-seq-task", "2025-01-01T00:00:00Z", "duplicate", `{}`,
+	); err == nil {
+		t.Fatal("duplicate current event sequence was accepted")
 	}
 }

@@ -552,6 +552,26 @@ func (s *Store) ListMCPInvocations(limit int) ([]MCPInvocationRecord, error) {
 		return nil, fmt.Errorf("list MCP invocations: %w", err)
 	}
 	defer rows.Close()
+	return scanMCPInvocations(rows)
+}
+
+// ListMCPInvocationsByTask returns durable invocation evidence for one task.
+func (s *Store) ListMCPInvocationsByTask(taskID string, limit int) ([]MCPInvocationRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`
+		SELECT id, task_id, server_id, server_name, tool_name, arguments, status,
+		       result, error, policy_decision, duration_ms, created_at, completed_at
+		FROM mcp_invocations WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list MCP invocations for task: %w", err)
+	}
+	defer rows.Close()
+	return scanMCPInvocations(rows)
+}
+
+func scanMCPInvocations(rows *sql.Rows) ([]MCPInvocationRecord, error) {
 	records := make([]MCPInvocationRecord, 0)
 	for rows.Next() {
 		var record MCPInvocationRecord

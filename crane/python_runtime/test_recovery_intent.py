@@ -99,6 +99,22 @@ class RecoveryIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed[-1]["payload"]["status"], "uncertain")
         self.assertIsNone(state.pending_operation)
 
+    async def test_successful_invocation_evidence_can_reconstruct_checkpoint_state(self):
+        state, step, tool = self._state_and_step()
+        manager = _RecordingManager()
+        with mock.patch.object(workflow_engine, "_persist_task_state"), \
+                mock.patch.object(protocol, "write_stdout") as write:
+            await workflow_engine._execute_tool_direct(state, step, manager, tool)
+
+        events = [call.args[0] for call in write.call_args_list if call.args and isinstance(call.args[0], dict)]
+        completed = [event for event in events if event.get("event_type") == "operation_completed"]
+        self.assertTrue(completed)
+        payload = completed[-1]["payload"]
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual(payload["invocation_id"], manager.calls[0][3])
+        self.assertEqual(payload["tool_call"]["invocation_id"], manager.calls[0][3])
+        self.assertEqual(payload["last_action_output"]["status"], "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

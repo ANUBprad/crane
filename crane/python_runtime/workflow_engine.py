@@ -1309,6 +1309,9 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
             invocation_id=tc.invocation_id,
             invocation_status=tc.status,
             error=tc.error,
+            tool_call=tc.to_dict(),
+            tool_output=output,
+            last_action_output=output,
         )
         return output
     except asyncio.TimeoutError:

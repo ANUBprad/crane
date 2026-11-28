@@ -24,11 +24,8 @@ const (
 	// Python's first import of the LangGraph stack can take several seconds on
 	// a cold Windows machine or under build load. Keep the probe bounded, but
 	// do not report a healthy runtime as unavailable during that cold start.
-	runtimeProbeTimeout = 15 * time.Second
-	maxConcurrentTasks  = 2
-	// A locally installed CPU-only chat model can take several minutes to load
-	// and answer its first request. Keep the bound, but allow real inference.
-	taskExecutionTimeout    = 180 * time.Second
+	runtimeProbeTimeout     = 15 * time.Second
+	maxConcurrentTasks      = 2
 	cancelAckTimeout        = 5 * time.Second
 	processCleanupTimeout   = 3 * time.Second
 	maxTaskInputBytes       = 64 << 10
@@ -38,6 +35,12 @@ const (
 )
 
 var (
+	// A locally installed CPU-only chat model can take several minutes to load
+	// and answer its first request. Keep the bound, but allow real inference.
+	// It is a variable so deterministic supervisor tests can exercise deadline
+	// handling without waiting for the production budget.
+	taskExecutionTimeout = 180 * time.Second
+
 	// ErrTaskNotAdmittable is returned before a task record is created.
 	ErrTaskNotAdmittable = errors.New("task is not admittable")
 	// ErrTaskNotActive reports a cancellation for a task with no live runtime.
@@ -484,14 +487,9 @@ func (s *Supervisor) ApproveTask(id string, approved bool, scope string) (persis
 	if err := s.store.UpdateTaskStatus(id, "queued"); err != nil {
 		return persistence.TaskRecord{}, err
 	}
-	// Restore context if missing.
-	s.activeMu.Lock()
-	if _, ok := s.taskContexts[id]; !ok {
-		ws, _ := ckpt["workspace"].(string)
-		convID, _ := ckpt["conversation_id"].(string)
-		s.taskContexts[id] = taskContext{ConversationID: convID, Workspace: ws}
-	}
-	s.activeMu.Unlock()
+	// Restore persisted conversation/workspace context if this supervisor did
+	// not already own it before the approval pause.
+	s.restoreTaskContext(id, updatedCheckpoint)
 	task, err := s.store.GetTask(id)
 	if err != nil {
 		return persistence.TaskRecord{}, err
@@ -700,11 +698,14 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 	s.activeMu.Lock()
 	s.active[id] = task
 	s.activeMu.Unlock()
+	keepContext := false
 	defer func() {
 		s.activeMu.Lock()
 		if s.active[id] == task {
 			delete(s.active, id)
-			delete(s.taskContexts, id)
+			if !keepContext {
+				delete(s.taskContexts, id)
+			}
 		}
 		s.activeMu.Unlock()
 	}()
@@ -766,19 +767,140 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 	// parent's pipe copies and can otherwise drop terminal protocol frames.
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
+	var waitErr error
 	select {
-	case <-waitDone:
+	case waitErr = <-waitDone:
 	case <-time.After(processCleanupTimeout):
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		<-waitDone
+		waitErr = <-waitDone
 	}
 	_ = stdin.Close()
 	if stderrText := strings.TrimSpace(stderr.String()); stderrText != "" {
 		fmt.Fprintln(os.Stderr, "CRANE: task runtime stderr: "+fmt.Sprint(persistence.RedactMCPValue(stderrText)))
 	}
-	task.finish(s, "failed", `{"code":"runtime_exited"}`, "Python runtime exited before a terminal result", nil)
+	if record, err := s.store.GetTaskRecord(id); err == nil && isTerminal(record.Status) {
+		return
+	}
+	if task.retired.Load() {
+		return
+	}
+	if s.ctx.Err() != nil {
+		s.emitEvent(id, "recovery_deferred", map[string]any{"reason": "supervisor_shutdown"})
+		return
+	}
+	if errors.Is(taskCtx.Err(), context.DeadlineExceeded) {
+		s.emitEvent(id, "task_deadline_exceeded", map[string]any{"timeout_ms": taskExecutionTimeout.Milliseconds()})
+		_ = task.finish(s, "failed", `{"code":"task_deadline_exceeded"}`, "Exceeded supervisor execution budget", nil)
+		return
+	}
+	resumeCheckpoint, shouldResume := s.handleRuntimeCrash(id, task, waitErr)
+	if shouldResume {
+		// The replacement run inherits the Conversation/workspace context. Keep
+		// it out of this run's deferred cleanup until the replacement exits.
+		keepContext = true
+		s.restoreTaskContext(id, resumeCheckpoint)
+		s.enqueue(id, input, resumeCheckpoint, true)
+	}
+}
+
+// handleRuntimeCrash reconciles a runtime exit that produced no terminal
+// result. It resumes only when the persisted checkpoint is safe or an exact
+// side-effect completion is evidenced; otherwise it finalizes conservatively.
+func (s *Supervisor) handleRuntimeCrash(id string, task *runningTask, waitErr error) ([]byte, bool) {
+	payload := map[string]any{"reason": boundedRuntimeExitReason(waitErr)}
+	checkpoint, ok := s.store.GetLatestTaskState(id)
+	if !ok {
+		payload["decision"] = "uncertain"
+		s.emitEvent(id, "runtime_crash", payload)
+		_ = task.finish(s, "failed", `{"code":"runtime_crash"}`, "Python runtime exited before a checkpoint was available", nil)
+		return nil, false
+	}
+	var state map[string]any
+	if err := json.Unmarshal(checkpoint, &state); err == nil {
+		if status, _ := state["execution_status"].(string); status == "waiting_for_approval" {
+			payload["decision"] = "approval_wait_preserved"
+			s.emitEvent(id, "runtime_crash", payload)
+			_ = s.store.UpdateTaskStatus(id, "waiting_approval")
+			s.restoreTaskContext(id, checkpoint)
+			return nil, false
+		}
+	}
+	decision, err := s.reconcileRecovery(id, checkpoint)
+	if err != nil {
+		decision = recoveryDecision{Action: "uncertain", Reason: "reconciliation_failed"}
+	}
+	payload["decision"] = decision.Action
+	payload["detail"] = decision.Reason
+	payload["evidence"] = decision.Evidence
+	s.emitEvent(id, "runtime_crash", payload)
+	switch decision.Action {
+	case "confirmed":
+		if err := s.store.SaveTaskState(id, decision.Checkpoint); err != nil {
+			_ = task.finish(s, "failed", `{"code":"recovery_checkpoint_failed"}`, "Recovered checkpoint could not be persisted", nil)
+			return nil, false
+		}
+		checkpoint = decision.Checkpoint
+		fallthrough
+	case "resume":
+		changed, err := s.store.TransitionTask(id, "starting", "queued", "starting", "running")
+		if err != nil {
+			_ = task.finish(s, "failed", `{"code":"recovery_transition_failed"}`, "Recovered task could not be requeued", nil)
+			return nil, false
+		}
+		if !changed {
+			// Another recovery path won the transition; never enqueue a second
+			// runtime for the same task.
+			s.emitEvent(id, "recovery_skipped", map[string]any{"reason": "recovery_transition_not_won", "decision": decision.Action})
+			return nil, false
+		}
+		s.emitEvent(id, "recovery_resumed", map[string]any{
+			"reason": decision.Reason, "checkpoint": true, "evidence": decision.Evidence,
+		})
+		return checkpoint, true
+	case "exhausted":
+		_ = task.finish(s, "failed", `{"code":"recovery_attempt_limit"}`, "Automatic recovery attempt limit reached", nil)
+	default:
+		_ = task.finish(s, "failed", `{"code":"ambiguous_recovery"}`, "Runtime exited during an operation whose completion could not be proven", nil)
+	}
+	return nil, false
+}
+
+func boundedRuntimeExitReason(err error) string {
+	if err == nil {
+		return "runtime_exited_without_terminal_result"
+	}
+	return boundedString(persistence.RedactMCPValue(err.Error()).(string), 500)
+}
+
+// restoreTaskContext rebuilds conversation and workspace context after a
+// supervisor or runtime restart. Persisted conversation messages remain the
+// durable source; in-memory context is only a bounded cache.
+func (s *Supervisor) restoreTaskContext(id string, checkpoint []byte) {
+	s.activeMu.Lock()
+	ctx := s.taskContexts[id]
+	s.activeMu.Unlock()
+	var state map[string]any
+	if len(checkpoint) > 0 && json.Unmarshal(checkpoint, &state) == nil {
+		if ctx.ConversationID == "" {
+			ctx.ConversationID, _ = state["conversation_id"].(string)
+		}
+		if ctx.Workspace == "" {
+			ctx.Workspace, _ = state["workspace"].(string)
+		}
+	}
+	if len(ctx.Messages) == 0 && persistence.ValidConversationID(ctx.ConversationID) {
+		messages, err := s.store.GetRecentConversationMessages(ctx.ConversationID, 200)
+		if err == nil {
+			for _, message := range messages {
+				ctx.Messages = append(ctx.Messages, python_protocol.ConversationMessage{Role: message.Role, Content: message.Content})
+			}
+		}
+	}
+	s.activeMu.Lock()
+	s.taskContexts[id] = ctx
+	s.activeMu.Unlock()
 }
 
 // mcpSubmissionContext supplies the task child with enabled server configs and
@@ -1027,24 +1149,83 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 		input := task["input"]
 		switch record.Status {
 		case "queued":
-			s.emitEvent(record.ID, "recovery_queued", map[string]any{"status": "queued"})
+			changed, err := s.store.TransitionTask(record.ID, "starting", "queued")
+			if err != nil {
+				s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "recovery_transition_failed"})
+				_ = s.finalize(record.ID, "failed", `{"code":"recovery_transition_failed"}`, "Queued task could not be claimed for recovery", nil)
+				continue
+			}
+			if !changed {
+				s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "recovery_transition_not_won"})
+				continue
+			}
+			s.emitEvent(record.ID, "recovery_queued", map[string]any{"status": "starting"})
 			s.enqueue(record.ID, input, nil, false)
 		case "starting", "running":
 			checkpoint, ok := s.store.GetLatestTaskState(record.ID)
-			if ok && safeToResume(checkpoint) {
-				s.emitEvent(record.ID, "recovery_resumed", map[string]any{"checkpoint": true})
-				_, _ = s.store.TransitionTask(record.ID, "starting", "queued", "starting", "running")
+			if !ok {
+				s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "checkpoint_unavailable"})
+				_ = s.finalize(record.ID, "failed", `{"code":"ambiguous_recovery"}`,
+					"interrupted task had no checkpoint after restart", nil)
+				continue
+			}
+			var checkpointState map[string]any
+			if err := json.Unmarshal(checkpoint, &checkpointState); err == nil {
+				if status, _ := checkpointState["execution_status"].(string); status == "waiting_for_approval" {
+					s.emitEvent(record.ID, "recovery_approval_preserved", map[string]any{"status": "waiting_approval"})
+					_ = s.store.UpdateTaskStatus(record.ID, "waiting_approval")
+					s.restoreTaskContext(record.ID, checkpoint)
+					continue
+				}
+			}
+			decision, err := s.reconcileRecovery(record.ID, checkpoint)
+			if err != nil {
+				decision = recoveryDecision{Action: "uncertain", Reason: "reconciliation_failed"}
+			}
+			s.emitEvent(record.ID, "recovery_reconciled", map[string]any{
+				"action": decision.Action, "reason": decision.Reason, "evidence": decision.Evidence,
+			})
+			if decision.resumable() {
+				if decision.Action == "confirmed" {
+					if err := s.store.SaveTaskState(record.ID, decision.Checkpoint); err != nil {
+						s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "checkpoint_write_failed"})
+						_ = s.finalize(record.ID, "failed", `{"code":"recovery_checkpoint_failed"}`, "Recovered checkpoint could not be persisted", nil)
+						continue
+					}
+					checkpoint = decision.Checkpoint
+				}
+				changed, err := s.store.TransitionTask(record.ID, "starting", "queued", "starting", "running")
+				if err != nil {
+					s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "recovery_transition_failed"})
+					_ = s.finalize(record.ID, "failed", `{"code":"recovery_transition_failed"}`, "Recovered task could not be requeued", nil)
+					continue
+				}
+				if !changed {
+					s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "recovery_transition_not_won", "decision": decision.Action})
+					continue
+				}
+				s.emitEvent(record.ID, "recovery_resumed", map[string]any{
+					"reason": decision.Reason, "checkpoint": true, "evidence": decision.Evidence,
+				})
+				s.restoreTaskContext(record.ID, checkpoint)
 				s.enqueue(record.ID, input, checkpoint, true)
 				continue
 			}
-			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "ambiguous_in_flight_work"})
-			_ = s.finalize(record.ID, "failed", `{"code":"ambiguous_recovery"}`,
-				"interrupted task was not resumed because an in-flight operation may have side effects", nil)
+			code, message := "ambiguous_recovery", "interrupted task was not resumed because an in-flight operation may have side effects"
+			if decision.Action == "exhausted" {
+				code, message = "recovery_attempt_limit", "automatic recovery attempt limit reached after restart"
+			}
+			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": decision.Reason})
+			_ = s.finalize(record.ID, "failed", fmt.Sprintf(`{"code":%q}`, code), message, nil)
 		case "cancelling":
 			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "unconfirmed_cancellation"})
 			_ = s.finalize(record.ID, "failed", `{"code":"cancellation_unconfirmed"}`,
 				"cancellation outcome could not be confirmed after restart", nil)
 		case "waiting_approval":
+			checkpoint, hasCheckpoint := s.store.GetLatestTaskState(record.ID)
+			if hasCheckpoint {
+				s.restoreTaskContext(record.ID, checkpoint)
+			}
 			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "approval_required"})
 		}
 	}
@@ -1057,12 +1238,13 @@ func safeToResume(checkpoint []byte) bool {
 		CurrentStep        string          `json:"current_step"`
 		LastToolSideEffect json.RawMessage `json:"last_tool_side_effect"`
 		SelectedTool       json.RawMessage `json:"selected_tool"`
+		PendingOperation   json.RawMessage `json:"pending_operation"`
 		Cancelled          bool            `json:"cancelled"`
 	}
 	if err := json.Unmarshal(checkpoint, &state); err != nil || state.Cancelled {
 		return false
 	}
-	if hasJSONValue(state.LastToolSideEffect) || hasJSONValue(state.SelectedTool) {
+	if hasJSONValue(state.LastToolSideEffect) || hasJSONValue(state.SelectedTool) || hasJSONValue(state.PendingOperation) {
 		return false
 	}
 	switch {
@@ -1070,6 +1252,8 @@ func safeToResume(checkpoint []byte) bool {
 		state.CurrentStep == "initialization",
 		state.CurrentStep == "normalizing",
 		state.CurrentStep == "planning",
+		strings.HasPrefix(state.CurrentStep, "executing:"),
+		strings.HasPrefix(state.CurrentStep, "recovered:"),
 		state.CurrentStep == "understanding_objective",
 		state.CurrentStep == "selecting_next_step",
 		state.CurrentStep == "evaluating",
