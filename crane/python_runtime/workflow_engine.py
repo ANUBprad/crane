@@ -75,6 +75,11 @@ class WorkflowCancelled(RuntimeError):
 
 logger = logging.getLogger("crane.workflow")
 
+_WAITING_STATUSES = {
+    ExecutionStatus.WAITING_FOR_APPROVAL.value,
+    ExecutionStatus.WAITING_FOR_USER_INPUT.value,
+}
+
 _CANCELLATIONS: Dict[str, threading.Event] = {}
 _CANCELLATIONS_LOCK = threading.Lock()
 _MANAGERS: Dict[str, MCPManager] = {}
@@ -179,6 +184,7 @@ def _persist_task_state(state: WorkflowState) -> None:
         "current_step": state.current_step,
         "graph_steps": state.graph_steps,
         "wall_clock_ms": state.wall_clock_ms,
+        "approval_wait_ms": state.approval_wait_ms,
         "result_summary": state.result_summary,
         "failure_reason": state.failure_reason,
         "cancelled": state.cancelled,
@@ -193,7 +199,18 @@ def _persist_task_state(state: WorkflowState) -> None:
 
 
 def _elapsed_ms(state: WorkflowState) -> int:
-    return max(0, int((time.time() - state.submitted_at) * 1000))
+    """Return active execution time, excluding completed approval waits."""
+    active_until = state.paused_at if state.paused_at is not None else time.time()
+    return max(0, int((active_until - state.submitted_at) * 1000 - state.approval_wait_ms))
+
+
+def _close_wait_pause(state: WorkflowState) -> None:
+    """Account for an approval wait once an exact grant resumes the workflow."""
+    if state.paused_at is None:
+        return
+    state.approval_wait_ms += max(0, int((time.time() - state.paused_at) * 1000))
+    state.paused_at = None
+    state.wall_clock_ms = _elapsed_ms(state)
 
 
 def _text(value: Any, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -736,6 +753,8 @@ def _mark_terminal(state: WorkflowState, execution_status: ExecutionStatus, summ
     state.result_summary = summary
     state.failure_reason = failure_reason
     state.completed_at = state.completed_at or time.time()
+    if execution_status.value in _WAITING_STATUSES and state.paused_at is None:
+        state.paused_at = time.time()
     state.wall_clock_ms = _elapsed_ms(state)
     if execution_status != ExecutionStatus.WAITING_FOR_APPROVAL:
         # A terminal state must not retain an approval checkpoint that would
@@ -805,6 +824,8 @@ def _final_response(state: WorkflowState) -> Dict[str, Any]:
         "tool_outputs": evidence,
         "verification": verification,
         "recovery_history": [r.to_dict() for r in state.recovery_history],
+        "wall_clock_ms": state.wall_clock_ms,
+        "approval_wait_ms": state.approval_wait_ms,
         "summary": state.result_summary,
         "failure_reason": state.failure_reason,
         "model_output": model_output,
@@ -877,11 +898,12 @@ async def node_normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
             _event(state.task_id, "generation.started", {"workspace": state.workspace, "plan_only": plan_only})
 
     # Resume: reset waiting approval/input steps if approvals/grants present.
-    if state.granted_approvals or state.execution_status in {ExecutionStatus.WAITING_FOR_APPROVAL.value, ExecutionStatus.WAITING_FOR_USER_INPUT.value}:
+    if state.granted_approvals or state.execution_status in _WAITING_STATUSES:
+        _close_wait_pause(state)
         for s in state.plan:
             if s.status in {"waiting_approval", "waiting_input"}:
                 s.status = "pending"
-        if state.execution_status in {ExecutionStatus.WAITING_FOR_APPROVAL.value, ExecutionStatus.WAITING_FOR_USER_INPUT.value}:
+        if state.execution_status in _WAITING_STATUSES:
             state.failure_reason = None
 
     state.state = TaskState.RUNNING

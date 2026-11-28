@@ -629,7 +629,24 @@ func TestApprovalCheckpointSurvivesSupervisorRestartAndResumesExactGrant(t *test
 	if err := store.UpdateTaskStatus(taskID, "waiting_approval"); err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := []byte(`{"state":"waiting_for_approval","execution_status":"waiting_for_approval","current_step":"repair_project","generation":{"pending_approval":{"scope":"generation:repair:restart-approval-task:abc123","reason":"Approve the generated repair"}}}`)
+	pausedAt := float64(time.Now().Add(-45*time.Second).UnixNano()) / float64(time.Second)
+	checkpointValue := map[string]any{
+		"state":            "waiting_for_approval",
+		"execution_status": "waiting_for_approval",
+		"current_step":     "repair_project",
+		"approval_wait_ms": 30_000,
+		"paused_at":        pausedAt,
+		"generation": map[string]any{
+			"pending_approval": map[string]any{
+				"scope":  scope,
+				"reason": "Approve the generated repair",
+			},
+		},
+	}
+	checkpoint, err := json.Marshal(checkpointValue)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SaveTaskState(taskID, checkpoint); err != nil {
 		t.Fatal(err)
 	}
@@ -685,6 +702,12 @@ func TestApprovalCheckpointSurvivesSupervisorRestartAndResumesExactGrant(t *test
 	}
 	if currentStep, _ := state["current_step"].(string); currentStep != "repair_project" {
 		t.Fatalf("resumed checkpoint lost workflow step: %#v", state)
+	}
+	if waitMS, ok := state["approval_wait_ms"].(float64); !ok || waitMS != 30_000 {
+		t.Fatalf("resumed checkpoint lost approval wait accounting: %#v", state)
+	}
+	if resumedPausedAt, ok := state["paused_at"].(float64); !ok || resumedPausedAt != pausedAt {
+		t.Fatalf("resumed checkpoint lost approval pause timestamp: %#v", state)
 	}
 	if _, err := restarted.CancelTask(taskID); err != nil {
 		t.Fatalf("cancel resumed helper task: %v", err)

@@ -311,6 +311,11 @@ class WorkflowState:
     completed_at: Optional[float] = None
     graph_steps: int = 0
     wall_clock_ms: int = 0
+    # Time spent explicitly waiting for approval does not consume the active
+    # execution budget. ``paused_at`` is set when a checkpoint enters a waiting
+    # state and cleared when a new runtime resumes it with an exact grant.
+    approval_wait_ms: int = 0
+    paused_at: Optional[float] = None
 
     # Planning / execution
     plan: List[PlanStep] = field(default_factory=list)
@@ -368,6 +373,8 @@ class WorkflowState:
             "completed_at": self.completed_at,
             "graph_steps": self.graph_steps,
             "wall_clock_ms": self.wall_clock_ms,
+            "approval_wait_ms": self.approval_wait_ms,
+            "paused_at": self.paused_at,
             "plan": [s.to_dict() for s in self.plan],
             "pending_steps": list(self.pending_steps),
             "completed_steps": list(self.completed_steps),
@@ -459,6 +466,8 @@ class WorkflowState:
             completed_at=data.get("completed_at"),
             graph_steps=int(data.get("graph_steps", 0)),
             wall_clock_ms=int(data.get("wall_clock_ms", 0)),
+            approval_wait_ms=max(0, int(data.get("approval_wait_ms", 0) or 0)),
+            paused_at=float(data["paused_at"]) if data.get("paused_at") is not None else None,
             plan=plan,
             pending_steps=pending_steps,
             completed_steps=completed_steps,
