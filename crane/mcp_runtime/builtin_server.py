@@ -7,19 +7,24 @@ execution tools are treated as security-sensitive.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import urllib.parse
 import urllib.request
 from html import unescape
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP
 
@@ -205,16 +210,134 @@ def fetch_url(url: str, max_bytes: int = MAX_FETCH_BYTES) -> str:
         return json.dumps({"error": f"fetch failed: {exc}", "url": url})
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _create_process_job(process: subprocess.Popen[Any]) -> Tuple[Any, Any]:
+    """Place a Windows process (and its descendants) under a kill-on-close job."""
+    from ctypes import wintypes
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimit),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    create_job = getattr(kernel32, "CreateJobObjectW")
+    create_job.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    create_job.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    job = create_job(None, None)
+    if not job:
+        raise OSError("could not create code process job")
+    info = ExtendedLimit()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        kernel32.CloseHandle(job)
+        raise OSError("could not configure code process job")
+    if not kernel32.AssignProcessToJobObject(job, process._handle):
+        kernel32.CloseHandle(job)
+        raise OSError("could not assign code process to job")
+    return job, kernel32
+
+
+def _terminate_process_tree(
+    process: subprocess.Popen[Any],
+    job: Any,
+    kernel32: Any,
+) -> None:
+    if job is not None and kernel32 is not None and kernel32.TerminateJobObject(job, 1):
+        return
+    if _is_windows():
+        with contextlib.suppress(OSError):
+            process.kill()
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def _drain_bounded(stream: Any, limit: int, output: Dict[str, Any], key: str) -> None:
+    captured = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            remaining = max(0, limit - len(captured))
+            if remaining:
+                captured.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+    output[key] = (bytes(captured), truncated)
+
+
+def _run_python_result(status: str, **fields: Any) -> str:
+    payload: Dict[str, Any] = {
+        "status": status,
+        "exit_code": None,
+        "stdout": "",
+        "stderr": "",
+        "timed_out": False,
+        "truncated": False,
+    }
+    payload.update(fields)
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False})
 def run_python(code: str, timeout_seconds: int = DEFAULT_CODE_TIMEOUT) -> str:
     """Run controlled Python code in a subprocess with timeout and output limits.
 
     Security-sensitive: code executes locally. Do not use for untrusted code
-    without explicit approval. No shell, bounded timeout/output.
+    without explicit approval. No shell, bounded timeout/output. Timeouts are
+    reported as failures and terminate the whole child process tree.
     """
     source = (code or "").strip()
     if not source:
-        return json.dumps({"error": "code must not be empty"})
+        return _run_python_result("failed", error="code must not be empty")
     timeout_seconds = max(1, min(int(timeout_seconds or DEFAULT_CODE_TIMEOUT), 60))
     with tempfile.TemporaryDirectory(prefix="crane-code-") as td:
         script = os.path.join(td, "snippet.py")
@@ -228,37 +351,100 @@ def run_python(code: str, timeout_seconds: int = DEFAULT_CODE_TIMEOUT) -> str:
             "PYTHONIOENCODING": "utf-8",
             "PYTHONNOUSERSITE": "1",
         }
+        popen_kwargs: Dict[str, Any] = {}
+        if _is_windows():
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        process: Optional[subprocess.Popen[Any]] = None
+        job: Any = None
+        kernel32: Any = None
+        output: Dict[str, Any] = {}
+        readers = []
+        started = time.time()
+        timed_out = False
+        exit_code: Optional[int] = None
         try:
-            proc = subprocess.run(
+            process = subprocess.Popen(
                 [sys.executable, "-I", script],
                 cwd=td,
                 env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                close_fds=True,
+                **popen_kwargs,
             )
-            stdout = (proc.stdout or "")[:MAX_CODE_OUTPUT]
-            stderr = (proc.stderr or "")[:MAX_CODE_OUTPUT]
-            return json.dumps({
-                "exit_code": proc.returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-                "timed_out": False,
-                "truncated": len(proc.stdout or "") > MAX_CODE_OUTPUT or len(proc.stderr or "") > MAX_CODE_OUTPUT,
-            }, ensure_ascii=False)
-        except subprocess.TimeoutExpired as exc:
-            stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
-            stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
-            return json.dumps({
-                "exit_code": None,
-                "stdout": stdout[:MAX_CODE_OUTPUT],
-                "stderr": stderr[:MAX_CODE_OUTPUT],
-                "timed_out": True,
-                "truncated": False,
-            }, ensure_ascii=False)
+            if _is_windows() and process.poll() is None:
+                job, kernel32 = _create_process_job(process)
+            for key, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
+                if pipe is not None:
+                    reader = threading.Thread(
+                        target=_drain_bounded,
+                        args=(pipe, MAX_CODE_OUTPUT, output, key),
+                        daemon=True,
+                    )
+                    reader.start()
+                    readers.append(reader)
+            try:
+                exit_code = process.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_tree(process, job, kernel32)
+                try:
+                    exit_code = process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    exit_code = None
+                if timed_out:
+                    exit_code = None
+            for reader in readers:
+                reader.join(timeout=1.0)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
+            for reader in readers:
+                reader.join(timeout=0.25)
+
+            stdout_bytes, stdout_truncated = output.get("stdout", (b"", False))
+            stderr_bytes, stderr_truncated = output.get("stderr", (b"", False))
+            error: Optional[str] = None
+            if timed_out:
+                error = f"run_python timed out after {timeout_seconds}s"
+            elif exit_code is None:
+                error = "run_python did not produce an exit code"
+            elif exit_code != 0:
+                error = f"run_python exited with status {exit_code}"
+            return _run_python_result(
+                "succeeded" if error is None else "failed",
+                exit_code=exit_code,
+                stdout=stdout_bytes.decode("utf-8", errors="replace"),
+                stderr=stderr_bytes.decode("utf-8", errors="replace"),
+                timed_out=timed_out,
+                truncated=bool(stdout_truncated or stderr_truncated),
+                timeout_seconds=timeout_seconds,
+                duration_ms=int((time.time() - started) * 1000),
+                **({"error": error} if error else {}),
+            )
         except Exception as exc:  # noqa: BLE001
-            return json.dumps({"error": f"execution failed: {exc}"})
+            return _run_python_result(
+                "failed",
+                error=f"execution failed: {exc}",
+                timed_out=False,
+                timeout_seconds=timeout_seconds,
+                duration_ms=int((time.time() - started) * 1000),
+            )
+        finally:
+            if process is not None and process.poll() is None:
+                _terminate_process_tree(process, job, kernel32)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=10)
+            for reader in readers:
+                reader.join(timeout=1.0)
+            if job is not None and kernel32 is not None:
+                kernel32.CloseHandle(job)
 
 
 if __name__ == "__main__":

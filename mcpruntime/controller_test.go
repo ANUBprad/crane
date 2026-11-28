@@ -211,6 +211,86 @@ func TestControllerStreamableHTTPInvocation(t *testing.T) {
 	}
 }
 
+func TestControllerBuiltinRunPythonTimeoutIsFailedAndConsumesApproval(t *testing.T) {
+	root := controllerTestRoot(t)
+	python := controllerPython(t)
+	if resolved, err := exec.LookPath(python); err == nil {
+		t.Setenv("PATH", filepath.Dir(resolved)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	t.Setenv("PYTHONPATH", root+string(os.PathListSeparator)+os.Getenv("PYTHONPATH"))
+	t.Setenv("CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node,"+python)
+	store := newControllerStore(t)
+	controller := startController(t, store, root)
+
+	arguments := map[string]any{
+		"code":            "import time\nprint('started', flush=True)\ntime.sleep(5)",
+		"timeout_seconds": 1,
+	}
+	blocked, err := controller.Invoke("crane-builtin", "run_python", arguments)
+	if err != nil {
+		t.Fatalf("initial built-in Invoke() error = %v", err)
+	}
+	if status, _ := blocked.Invocation["status"].(string); status != "blocked" {
+		t.Fatalf("initial built-in status = %v, invocation = %#v", status, blocked.Invocation)
+	}
+	if blocked.ApprovalRequestID == "" {
+		t.Fatal("run_python did not request exact approval")
+	}
+	decision, err := controller.DecideApproval(blocked.ApprovalRequestID, "granted", "test-user")
+	if err != nil || decision.Status != "granted" {
+		t.Fatalf("DecideApproval() = %#v, %v", decision, err)
+	}
+
+	result, err := controller.Invoke("crane-builtin", "run_python", arguments)
+	if err != nil {
+		t.Fatalf("approved built-in Invoke() error = %v", err)
+	}
+	status, _ := result.Invocation["status"].(string)
+	if status != "failed" {
+		t.Fatalf("timed-out built-in status = %v, invocation = %#v", status, result.Invocation)
+	}
+	errorText, _ := result.Invocation["error"].(string)
+	if !strings.Contains(errorText, "timed out") {
+		t.Fatalf("timed-out built-in error = %q", errorText)
+	}
+	payload, _ := result.Invocation["result"].(map[string]any)
+	text, _ := payload["text"].(string)
+	if !strings.Contains(text, "started") {
+		t.Fatalf("timed-out built-in result did not retain partial output: %q", text)
+	}
+
+	fingerprint := persistence.ApprovalFingerprint("mcp-daemon", "crane-builtin", "run_python", arguments)
+	grants, err := store.GrantedApprovalFingerprints("mcp-daemon")
+	if err != nil {
+		t.Fatalf("GrantedApprovalFingerprints() error = %v", err)
+	}
+	if hasFingerprint(grants, fingerprint) {
+		t.Fatal("exact approval grant survived a timed-out attempt")
+	}
+	replay, err := controller.Invoke("crane-builtin", "run_python", arguments)
+	if err != nil {
+		t.Fatalf("replay Invoke() error = %v", err)
+	}
+	if replayStatus, _ := replay.Invocation["status"].(string); replayStatus != "blocked" {
+		t.Fatalf("replay after timeout status = %v, invocation = %#v", replayStatus, replay.Invocation)
+	}
+
+	invocations, err := store.ListMCPInvocations(20)
+	if err != nil {
+		t.Fatalf("ListMCPInvocations() error = %v", err)
+	}
+	found := false
+	for _, invocation := range invocations {
+		if invocation.ToolName == "run_python" && invocation.Status == "failed" && strings.Contains(invocation.Error, "timed out") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("persisted invocation did not record the timeout: %#v", invocations)
+	}
+}
+
 func TestControllerStartIncludesStderrOnFailure(t *testing.T) {
 	store := newControllerStore(t)
 	python := controllerPython(t)

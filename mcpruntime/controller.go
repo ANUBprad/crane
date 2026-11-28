@@ -713,10 +713,10 @@ func (c *Controller) Invoke(serverID, toolName string, arguments map[string]any)
 		return InvokeResult{}, err
 	}
 	if approved {
-		if status, _ := result.Invocation["status"].(string); status == "succeeded" {
-			if consumeErr := c.store.ConsumeGrantedApproval(taskID, fingerprint); consumeErr != nil {
-				return InvokeResult{}, consumeErr
-			}
+		// The grant authorizes one attempt. A failed or timed-out attempt must
+		// not leave the exact action eligible for an automatic replay.
+		if consumeErr := c.store.ConsumeGrantedApproval(taskID, fingerprint); consumeErr != nil {
+			return InvokeResult{}, consumeErr
 		}
 	}
 	return InvokeResult{Invocation: result.Invocation, ApprovalRequestID: approvalID}, nil

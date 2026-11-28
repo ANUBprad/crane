@@ -434,6 +434,38 @@ def _parse_call_result(result: Any) -> Tuple[str, Optional[Dict[str, Any]], bool
     return "\n".join(parts), structured, bool(result.isError)
 
 
+def _tool_result_error(text: str, structured: Optional[Dict[str, Any]]) -> str:
+    """Detect failures embedded in an otherwise non-error MCP payload.
+
+    MCP ``isError`` describes transport/tool errors, but a tool can complete
+    normally while reporting an internal failure such as a Python timeout.
+    Such a result must never be normalized to a successful invocation.
+    """
+    payloads: List[Dict[str, Any]] = []
+    if isinstance(structured, dict):
+        payloads.append(structured)
+    candidates = [text.strip()] + [line.strip() for line in text.splitlines()]
+    for candidate in candidates:
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            payloads.append(parsed)
+
+    for payload in payloads:
+        error = payload.get("error")
+        if payload.get("timed_out") is True:
+            return str(error or "tool execution timed out")
+        if payload.get("status") == "failed":
+            return str(error or "tool reported a failed result")
+        if isinstance(error, str) and error.strip():
+            return error.strip()
+    return ""
+
+
 class _PolicyInterceptor:
     """Adapter interceptor that routes every model tool call through CRANE policy."""
 
@@ -724,6 +756,11 @@ class MCPManager:
                     self._finish(record)
                     self._emit_tool_result(record)
                     return record
+                if tool.policy_class != POLICY_ALLOWED:
+                    # One grant authorizes exactly one attempt, successful or
+                    # not. A timeout must not make a non-idempotent action
+                    # eligible for silent replay.
+                    self.granted_fingerprints.discard(fingerprint)
 
                 assert managed.session is not None
                 result = await asyncio.wait_for(
@@ -736,14 +773,14 @@ class MCPManager:
                     ),
                     timeout=managed.config.invocation_timeout_seconds,
                 )
-                text, structured, is_error = _parse_call_result(result)
+                text, structured, transport_error = _parse_call_result(result)
+                embedded_error = _tool_result_error(text, structured)
+                is_error = transport_error or bool(embedded_error)
                 record.result_text = redact(text)
                 record.structured_result = redact(structured) if structured is not None else None
                 record.status = "failed" if is_error else "succeeded"
                 if is_error:
-                    record.error = redact(record.result_text) or "MCP tool reported an error"
-                elif tool.policy_class != POLICY_ALLOWED:
-                    self.granted_fingerprints.discard(fingerprint)
+                    record.error = redact(embedded_error or record.result_text) or "MCP tool reported an error"
             except Exception as exc:  # noqa: BLE001 - never leak transport internals
                 normalized = self._normalize_error(exc, "mcp_invocation_failed")
                 record.status = "failed"
