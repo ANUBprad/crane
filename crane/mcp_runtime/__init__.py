@@ -715,6 +715,7 @@ class MCPManager:
         server_id: str,
         tool_name: str,
         arguments: Optional[Dict[str, Any]] = None,
+        invocation_id: Optional[str] = None,
     ) -> MCPInvocationRecord:
         args = redact(arguments or {})
         if not isinstance(args, dict):
@@ -724,7 +725,7 @@ class MCPManager:
             if managed is None:
                 raise MCPError("mcp_server_not_found", "MCP server is not registered")
             record = MCPInvocationRecord(
-                invocation_id=str(uuid.uuid4()),
+                invocation_id=invocation_id or str(uuid.uuid4()),
                 server_id=server_id,
                 server_name=managed.config.name,
                 tool_name=tool_name,

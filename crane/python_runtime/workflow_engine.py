@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 
 from crane.mcp_runtime import (
     MCPManager,
+    action_fingerprint,
     canonical_json,
     classify_tool,
     configure_manager,
@@ -58,6 +59,7 @@ from crane.python_runtime.workflow_state import (
     MAX_TOOL_ERROR_CHARS,
     MAX_TOOL_OUTPUT_CHARS,
     MAX_WALL_CLOCK_MS,
+    PendingOperation,
     PlanStep,
     RecoveryRecord,
     TaskState,
@@ -196,6 +198,59 @@ def _persist_task_state(state: WorkflowState) -> None:
         "state": state.state.value if isinstance(state.state, TaskState) else str(state.state),
         "execution_status": state.execution_status,
     })
+
+
+def _begin_pending_operation(
+    state: WorkflowState,
+    kind: str,
+    step_id: str,
+    *,
+    action_digest: str = "",
+    scope: str = "",
+    invocation_id: str = "",
+    server_id: str = "",
+    tool_name: str = "",
+    details: Optional[Dict[str, Any]] = None,
+) -> PendingOperation:
+    """Persist the exact operation intent before a possible side effect."""
+    operation = PendingOperation(
+        operation_id=str(uuid.uuid4()),
+        kind=kind,
+        step_id=step_id,
+        started_at=time.time(),
+        action_digest=action_digest,
+        scope=scope,
+        invocation_id=invocation_id,
+        server_id=server_id,
+        tool_name=tool_name,
+        details=redact(details or {}),
+    )
+    state.pending_operation = operation
+    _event(state.task_id, "operation_pending", operation.to_dict())
+    # This checkpoint must reach durable storage before the side effect starts.
+    _persist_task_state(state)
+    return operation
+
+
+def _finish_pending_operation(
+    state: WorkflowState,
+    status: str,
+    **evidence: Any,
+) -> None:
+    """Record that an operation ended; never infer this from a restart."""
+    operation = state.pending_operation
+    if operation is None:
+        return
+    payload: Dict[str, Any] = {
+        "operation_id": operation.operation_id,
+        "kind": operation.kind,
+        "step_id": operation.step_id,
+        "action_digest": operation.action_digest,
+        "status": status,
+    }
+    payload.update(redact(evidence))
+    _event(state.task_id, "operation_completed", payload)
+    state.pending_operation = None
 
 
 def _elapsed_ms(state: WorkflowState) -> int:
@@ -1207,9 +1262,21 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
     if len(state.tool_calls) >= MAX_TOOL_CALLS_PER_TASK:
         return {"status": "failed", "error": f"Exceeded maximum tool calls per task ({MAX_TOOL_CALLS_PER_TASK})", "tool_name": name, "server_id": server_id, "arguments": args}
 
+    operation = _begin_pending_operation(
+        state,
+        "mcp_tool",
+        step.step_id,
+        action_digest=action_fingerprint(state.task_id, server_id, name, args),
+        invocation_id=str(uuid.uuid4()),
+        server_id=server_id,
+        tool_name=name,
+    )
     start = time.time()
     try:
-        record = await asyncio.wait_for(manager.invoke(server_id, name, args), timeout=DEFAULT_TOOL_TIMEOUT_MS / 1000)
+        record = await asyncio.wait_for(
+            manager.invoke(server_id, name, args, invocation_id=operation.invocation_id),
+            timeout=DEFAULT_TOOL_TIMEOUT_MS / 1000,
+        )
         duration = int((time.time() - start) * 1000)
         tc = ToolCallRecord(
             invocation_id=getattr(record, "invocation_id", ""),
@@ -1236,6 +1303,13 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
         }
         state.tool_outputs.append(output)
         _event(state.task_id, "tool_observed", {"step_id": step.step_id, "tool_name": name, "status": tc.status})
+        _finish_pending_operation(
+            state,
+            "succeeded" if tc.status == "succeeded" else "failed",
+            invocation_id=tc.invocation_id,
+            invocation_status=tc.status,
+            error=tc.error,
+        )
         return output
     except asyncio.TimeoutError:
         duration = int((time.time() - start) * 1000)
@@ -1243,6 +1317,7 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
         tc = ToolCallRecord(step_id=step.step_id, server_id=server_id, tool_name=name, arguments=redact(args), error=err, status="failed", duration_ms=duration, timestamp=start)
         state.tool_calls.append(tc)
         state.tool_outputs.append({"step_id": step.step_id, "server_id": server_id, "tool_name": name, "arguments": redact(args), "status": "failed", "error": err, "duration_ms": duration})
+        _finish_pending_operation(state, "uncertain", invocation_id=operation.invocation_id, invocation_status="timeout", error=err)
         return {"status": "failed", "error": err, "tool_name": name, "server_id": server_id, "arguments": args}
     except Exception as exc:  # noqa: BLE001
         duration = int((time.time() - start) * 1000)
@@ -1250,6 +1325,7 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
         tc = ToolCallRecord(step_id=step.step_id, server_id=server_id, tool_name=name, arguments=redact(args), error=err, status="failed", duration_ms=duration, timestamp=start)
         state.tool_calls.append(tc)
         state.tool_outputs.append({"step_id": step.step_id, "server_id": server_id, "tool_name": name, "arguments": redact(args), "status": "failed", "error": err, "duration_ms": duration})
+        _finish_pending_operation(state, "uncertain", invocation_id=operation.invocation_id, invocation_status="exception", error=err)
         return {"status": "failed", "error": err, "tool_name": name, "server_id": server_id, "arguments": args}
     finally:
         state.selected_tool = None
@@ -1946,6 +2022,15 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
             state.generation["status"] = "plan_only"
             return {"status": "succeeded", "output": {"plan_only": True, "planned_files": [op.path for op in ops], "file_count": len(ops)}}
 
+        operation = _begin_pending_operation(
+            state, "generation_apply", step.step_id,
+            action_digest=digest, scope=required_scope,
+            details={
+                "paths": [item.path for item in ops][:50],
+                "overwrite_paths": overwrite_paths[:50],
+                "file_count": len(ops),
+            },
+        )
         stage = gen.stage_operations(ws, ops)
         state.generation["staged"] = stage
         for f in stage.get("files", []):
@@ -1957,6 +2042,14 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
         for rec in state.generation["applied"]:
             if isinstance(rec, dict):
                 _event(state.task_id, "generation.file.written", {"path": rec.get("path"), "operation": rec.get("operation")})
+        _finish_pending_operation(
+            state, "succeeded", operation_id=operation.operation_id,
+            generation_updates={"applied": state.generation["applied"], "status": "files_applied"},
+            last_action_output={"status": "succeeded", "output": {
+                "applied_count": applied.get("count", 0),
+                "files": [r.get("path") for r in state.generation["applied"] if isinstance(r, dict)],
+            }},
+        )
         gen.cleanup_stage(stage, ws)
         return {"status": "succeeded", "output": {"applied_count": applied.get("count", 0), "files": [r.get("path") for r in state.generation["applied"] if isinstance(r, dict)]}}
 
@@ -1985,6 +2078,11 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
         if not _consume_grant(state, validate_scope):
             return {"status": "failed", "error": "validation approval grant is stale"}
         state.generation.pop("pending_approval", None)
+        operation = _begin_pending_operation(
+            state, "generation_validate", step.step_id,
+            action_digest=digest, scope=validate_scope,
+            details={"commands": [cmd.name for cmd in commands][:20]},
+        )
         results = []
         for cmd in commands:
             _event(state.task_id, "validation.started", {"name": cmd.name, "argv": cmd.argv})
@@ -1997,6 +2095,16 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
         state.generation["validation_results"] = safe_results
         ok = all(r.get("status") == "succeeded" for r in results if r.get("status") != "skipped")
         state.generation["status"] = "validated" if ok else "validation_failed"
+        _finish_pending_operation(
+            state, "succeeded" if ok else "failed",
+            generation_updates={
+                "validation_results": [_validation_event_details(r) for r in safe_results],
+                "status": state.generation["status"],
+            },
+            last_action_output={"status": "succeeded" if ok else "failed", "output": {
+                "validation_results": [_validation_event_details(r) for r in safe_results],
+            }},
+        )
         return {"status": "succeeded" if ok else "failed", "output": {"validation_results": safe_results}}
 
     if sid == "repair_project":
@@ -2084,6 +2192,15 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
             return {"status": "failed", "error": "repair approval grant is stale", "output": {"validation_results": results}}
         state.generation.pop("pending_approval", None)
 
+        operation = _begin_pending_operation(
+            state, "generation_repair", step.step_id,
+            action_digest=digest, scope=repair_scope,
+            details={
+                "attempt": attempts + 1,
+                "paths": [item.path for item in ops][:50],
+                "overwrite_paths": overwrite_paths[:50],
+            },
+        )
         state.generation["repair_attempts"] = attempts + 1
         _event(state.task_id, "repair.started", {"attempt": attempts + 1, "digest": digest})
         try:
@@ -2095,7 +2212,14 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
             state.generation.pop("pending_repair_manifest", None)
             state.generation.pop("pending_repair_digest", None)
         except Exception as exc:  # noqa: BLE001
-            return {"status": "failed", "error": f"Repair apply failed: {exc}"}
+            _finish_pending_operation(
+                state, "uncertain", attempt=attempts + 1,
+                error=f"Repair apply failed: {type(exc).__name__}",
+                generation_updates={"repair_attempts": attempts + 1},
+                generation_clear=["pending_repair_manifest", "pending_repair_digest"],
+                last_action_output={"status": "failed", "error": "Repair apply failed"},
+            )
+            return {"status": "failed", "error": f"Repair apply failed: {type(exc).__name__}"}
         repair_applied = [r.get("path") for r in applied.get("applied", []) if isinstance(r, dict)]
         for rec in applied.get("applied", []):
             if isinstance(rec, dict):
@@ -2130,6 +2254,25 @@ async def _exec_generation_step(state: WorkflowState, step: PlanStep) -> Dict[st
             "validation_status": [r.get("status") for r in safe_results2],
             "exit_codes": [r.get("exit_code") for r in safe_results2],
         })
+        _finish_pending_operation(
+            state, "succeeded" if ok else "failed",
+            attempt=attempts + 1,
+            generation_updates={
+                "validation_results": [_validation_event_details(r) for r in safe_results2],
+                "status": state.generation["status"],
+                "repair_attempts": attempts + 1,
+            },
+            generation_clear=["pending_repair_manifest", "pending_repair_digest"],
+            recovered_step_ids=["validate_project"] if ok else [],
+            last_action_output={
+                "status": "succeeded" if ok else "failed",
+                "output": {
+                    "applied": applied.get("applied", []),
+                    "validation_results": [_validation_event_details(r) for r in safe_results2],
+                    "attempt": attempts + 1,
+                },
+            },
+        )
         if ok:
             # A successful repair revalidated the same project, so the failed
             # validation step is resolved by recovery rather than left as a

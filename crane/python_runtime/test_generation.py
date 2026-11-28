@@ -655,6 +655,42 @@ class GenerationWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(replayed["status"], "blocked", replayed)
             self.assertNotEqual(replayed["approval_scope"], scope)
 
+    async def test_generate_files_persists_operation_intent_before_writes(self):
+        state, step = self._state_and_step("generate_files")
+        ops = gen.validate_file_operations(self.ws, [
+            {"path": "intent.txt", "operation": "write", "content": "recoverable\n"},
+        ])
+        state.generation["manifest"] = [op.to_dict() for op in ops]
+        with mock.patch("crane.python_runtime.protocol.write_stdout"):
+            blocked = await workflow_engine._exec_generation_step(state, step)
+        scope = blocked["approval_scope"]
+        state.granted_approvals = [scope]
+        state.generation["approvals_granted"] = [scope]
+
+        observed = {}
+
+        def capture_intent(current):
+            observed["pending"] = (
+                current.pending_operation.to_dict()
+                if current.pending_operation is not None else None
+            )
+            self.assertFalse((self.ws / "intent.txt").exists())
+
+        with mock.patch.object(workflow_engine, "_persist_task_state", side_effect=capture_intent), \
+                mock.patch("crane.python_runtime.protocol.write_stdout") as write:
+            result = await workflow_engine._exec_generation_step(state, step)
+
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertIsNotNone(observed["pending"])
+        self.assertEqual(observed["pending"]["kind"], "generation_apply")
+        self.assertIsNone(state.pending_operation)
+        events = [call.args[0] for call in write.call_args_list if call.args and isinstance(call.args[0], dict)]
+        pending_events = [e for e in events if e.get("event_type") == "operation_pending"]
+        completed_events = [e for e in events if e.get("event_type") == "operation_completed"]
+        self.assertTrue(pending_events)
+        self.assertTrue(completed_events)
+        self.assertEqual(completed_events[-1]["payload"]["generation_updates"]["status"], "files_applied")
+
     async def test_validation_requires_exact_command_digest_scope(self):
         state, step = self._state_and_step("validate_project")
         state.generation["validation_plan"] = [{

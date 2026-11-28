@@ -283,6 +283,57 @@ class ApprovalRequest:
         )
 
 
+@dataclass
+class PendingOperation:
+    """Durable intent for one consequential operation before it starts.
+
+    The checkpoint carrying this record is written before the side effect. A
+    replacement runtime must never replay an operation whose completion cannot
+    be proven from a persisted invocation or operation-completed event.
+    """
+
+    operation_id: str
+    kind: str
+    step_id: str
+    started_at: float
+    action_digest: str = ""
+    scope: str = ""
+    invocation_id: str = ""
+    server_id: str = ""
+    tool_name: str = ""
+    details: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "operation_id": self.operation_id,
+            "kind": self.kind,
+            "step_id": self.step_id,
+            "started_at": float(self.started_at),
+            "action_digest": self.action_digest,
+            "scope": self.scope,
+            "invocation_id": self.invocation_id,
+            "server_id": self.server_id,
+            "tool_name": self.tool_name,
+            "details": self.details,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PendingOperation":
+        raw_details = data.get("details")
+        return cls(
+            operation_id=str(data.get("operation_id") or ""),
+            kind=str(data.get("kind") or ""),
+            step_id=str(data.get("step_id") or ""),
+            started_at=float(data.get("started_at") or time.time()),
+            action_digest=str(data.get("action_digest") or ""),
+            scope=str(data.get("scope") or ""),
+            invocation_id=str(data.get("invocation_id") or ""),
+            server_id=str(data.get("server_id") or ""),
+            tool_name=str(data.get("tool_name") or ""),
+            details=dict(raw_details) if isinstance(raw_details, dict) else {},
+        )
+
+
 # ---------------------------------------------------------------------------
 # Workflow state
 # ---------------------------------------------------------------------------
@@ -327,6 +378,7 @@ class WorkflowState:
 
     # Tool and approval tracking
     selected_tool: Optional[Dict[str, Any]] = None
+    pending_operation: Optional[PendingOperation] = None
     tool_calls: List[ToolCallRecord] = field(default_factory=list)
     tool_outputs: List[Dict[str, Any]] = field(default_factory=list)
     approval_requests: List[ApprovalRequest] = field(default_factory=list)
@@ -382,6 +434,7 @@ class WorkflowState:
             "current_step_id": self.current_step_id,
             "current_step_index": self.current_step_index,
             "selected_tool": self.selected_tool,
+            "pending_operation": self.pending_operation.to_dict() if self.pending_operation is not None else None,
             "tool_calls": [tc.to_dict() for tc in self.tool_calls],
             "tool_outputs": list(self.tool_outputs),
             "approval_requests": [ar.to_dict() for ar in self.approval_requests],
@@ -475,6 +528,10 @@ class WorkflowState:
             current_step_id=data.get("current_step_id"),
             current_step_index=int(data.get("current_step_index", -1)),
             selected_tool=data.get("selected_tool"),
+            pending_operation=(
+                PendingOperation.from_dict(data["pending_operation"])
+                if isinstance(data.get("pending_operation"), dict) else None
+            ),
             tool_calls=tool_calls,
             tool_outputs=tool_outputs,
             approval_requests=approval_requests,
