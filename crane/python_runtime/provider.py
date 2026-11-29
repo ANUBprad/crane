@@ -621,18 +621,24 @@ def _parse_tool_arguments(value: Any) -> Dict[str, Any]:
 def _tool_json_schema(tool: Any) -> Optional[Dict[str, Any]]:
     """Read the JSON schema exposed by a LangChain tool, if available."""
     schema_object = getattr(tool, "args_schema", None)
-    if schema_object is None:
-        return None
-    for method_name in ("model_json_schema", "schema"):
-        method = getattr(schema_object, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            schema = method()
-        except Exception:  # noqa: BLE001 - schema introspection is best-effort
-            continue
-        if isinstance(schema, dict):
-            return schema
+    if isinstance(schema_object, dict):
+        return schema_object
+    if schema_object is not None:
+        for method_name in ("model_json_schema", "schema"):
+            method = getattr(schema_object, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                schema = method()
+            except Exception:  # noqa: BLE001 - schema introspection is best-effort
+                continue
+            if isinstance(schema, dict):
+                return schema
+    args = getattr(tool, "args", None)
+    if isinstance(args, dict):
+        # LangChain tools expose args as a properties mapping; wrap it so the
+        # coercion logic can read properties consistently.
+        return {"type": "object", "properties": args}
     return None
 
 

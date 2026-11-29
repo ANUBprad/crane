@@ -94,12 +94,15 @@ class FakeTool:
         name: str,
         result: Any = None,
         error: Optional[Exception] = None,
-        args_schema: Optional[Dict[str, Any]] = None,
+        args_schema: Optional[Any] = None,
     ) -> None:
         self.name = name
         self.result = {"ok": True} if result is None else result
         self.error = error
-        self.args_schema = FakeArgsSchema(args_schema) if args_schema is not None else None
+        if args_schema is None or isinstance(args_schema, dict):
+            self.args_schema = args_schema
+        else:
+            self.args_schema = FakeArgsSchema(args_schema)
         self.calls: List[Dict[str, Any]] = []
 
     async def ainvoke(self, arguments: Dict[str, Any]) -> Any:
@@ -400,6 +403,23 @@ class ProviderToolLoopTests(unittest.TestCase):
         }
         self.assertEqual(tool.calls, [expected])
         self.assertEqual(result["tool_calls"][0]["arguments"], expected)
+
+    def test_dict_args_schema_is_coerced_like_mcp_adapter(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "max_results": {"default": 5, "title": "Max Results", "type": "integer"},
+                "query": {"title": "Query", "type": "string"},
+            },
+        }
+        tool = FakeTool("probe_tool_probe", {"ok": True}, args_schema=schema)
+        responses = [
+            FakeToolResponse(tool_calls=[{"id": "dict-1", "name": "probe_tool_probe", "args": {"query": "docs", "max_results": "10"}}]),
+            FakeToolResponse("ok"),
+        ]
+        result, _ = self.run_loop(responses, [tool])
+        self.assertEqual(tool.calls, [{"query": "docs", "max_results": 10}])
+        self.assertEqual(result["tool_calls"][0]["arguments"], {"query": "docs", "max_results": 10})
 
     def test_unprefixed_tool_name_resolves_to_unique_registered_tool(self) -> None:
         tool = FakeTool("probe_tool_probe", {"invoked": True})
