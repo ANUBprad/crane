@@ -93,6 +93,8 @@ Invoke-RestMethod -Method Get `
 - Read-only tools may run without a prompt when policy permits.
 - Destructive, sensitive, execution-capable, privilege-changing, and externally consequential tools require exact-action approval.
 - Approvals are bound to an action fingerprint. Changed arguments require a new decision.
+- For task-driven MCP calls, the fingerprint also includes the task's authorized workspace. The same tool action in another project directory needs its own approval.
+- Stdio MCP servers started for a task use that authorized workspace as their working directory; the CRANE Python child itself still starts under the private runtime directory.
 - Denials prevent invocation. Pending approvals persist across supervisor restart.
 - Invocation records and redacted results are persisted in SQLite.
 

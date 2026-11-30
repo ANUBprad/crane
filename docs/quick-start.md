@@ -22,13 +22,15 @@ crane status
 
 `crane start` launches a detached supervisor and waits for the authenticated loopback API at `127.0.0.1:8787` to become healthy. It refuses to start a duplicate supervisor if the port is already held. `crane status` reports supervisor, runtime, persistence, and readiness state.
 
-## 3. Submit a task
+## 3. Choose a workspace and submit a task
 
 ```powershell
-crane run "Summarize what CRANE can do with local tools"
+cd 'C:\path\to\your\project'
+crane workspace
+crane run "Inspect this project and report what changed"
 ```
 
-The command prints a durable task ID. The task keeps running after the terminal exits.
+The command prints the resolved workspace and a durable task ID. The task keeps running after the terminal exits. `crane run` uses the current directory by default; pass `--workspace <dir>` to target another existing project directory. Paths are canonicalized before admission, and the result is stored on the task for later inspection and recovery.
 
 ```powershell
 crane tasks list
@@ -79,6 +81,7 @@ crane stop
 ```powershell
 crane version
 crane doctor --output json
+crane workspace --output json
 crane start --timeout 60
 crane stop --timeout 30
 crane run "task text" --output json

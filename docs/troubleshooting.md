@@ -8,7 +8,7 @@ crane doctor --output json
 crane status
 ```
 
-`doctor` works without a running supervisor and reports the active release, Python runtime, SQLite, MCP modules, Ollama state, and actionable issues. `status` requires a running supervisor.
+`doctor` works without a running supervisor and reports the active release, Python runtime, SQLite, MCP modules, workspace, Ollama state, and actionable issues. `status` requires a running supervisor.
 
 ## Supervisor will not start
 
@@ -55,6 +55,17 @@ Symptom: unsupported schema version, invalid provider, invalid `ollama_host`, or
 - If a migration backup exists, inspect `%LOCALAPPDATA%\CRANE\config\config.json.bak`.
 - After editing, restart: `crane stop` then `crane start`.
 
+## Workspace rejected or wrong project targeted
+
+Symptom: `invalid_workspace`, `workspace path must be absolute`, `workspace path is inaccessible`, or a task targets a different directory than expected.
+
+- Run `crane workspace` from the intended project directory and compare the canonical path it prints.
+- `crane run`, `crane create`, `crane chat`, and `crane task create` default to the caller's current directory. Pass `--workspace <dir>` when invoking from elsewhere.
+- The local API requires an absolute workspace path because it has no caller working directory. The CLI resolves relative paths before submission.
+- The path must exist, be a directory, and not be a filesystem root. Symlinks and junctions are resolved to their canonical target.
+- Check `crane status <task-id>` or `crane tasks list --output json` for the workspace actually stored on the task.
+- A queued task interrupted before its first checkpoint recovers its workspace from the durable task record. There is no global workspace setting; each task carries its own authorized directory.
+
 ## Ollama not reachable or no models
 
 Symptom: `crane models` says Ollama is not reachable or lists no models.
@@ -94,8 +105,9 @@ Symptom: `crane mcp list` shows `status=error`, or a task reports a tool failure
 
 Symptom: a task waits for approval or reports an approval scope mismatch.
 
-- Approvals are exact-action grants. A changed tool name, target, or argument requires a new decision.
+- Approvals are exact-action grants. A changed tool name, target, argument, or authorized workspace requires a new decision.
 - Pending approvals persist across restart; they are not implicitly granted.
+- Workflow tool calls inherit the task's durable workspace. Approval from a different workspace cannot authorize the same tool action there.
 - Use the authenticated `/v1/mcp/approvals` API to list and decide requests.
 - Do not approve based on tool descriptions or model output; those are untrusted data.
 
