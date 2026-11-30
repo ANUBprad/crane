@@ -2,7 +2,9 @@ package runtimeenv
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -37,6 +39,35 @@ func TestEnsureDataDirectories(t *testing.T) {
 		if info, err := os.Stat(filepath.Join(root, "CRANE", name)); err != nil || !info.IsDir() {
 			t.Fatalf("directory %s missing: %v", name, err)
 		}
+	}
+}
+
+func TestConfigurePrefersPrivatePythonOnPath(t *testing.T) {
+	root := t.TempDir()
+	pythonDir := filepath.Join(root, "python")
+	if err := os.MkdirAll(pythonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pythonExe := filepath.Join(pythonDir, "python.exe")
+	if err := os.WriteFile(pythonExe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	systemPath := filepath.Join(root, "system")
+	t.Setenv("CRANE_PYTHON", pythonExe)
+	t.Setenv("CRANE_PYTHON_HOME", root)
+	t.Setenv("PATH", systemPath)
+
+	cmd := exec.Command("crane-child")
+	Configure(cmd)
+	found := ""
+	for _, entry := range cmd.Env {
+		if strings.HasPrefix(strings.ToLower(entry), "path=") {
+			found = entry[len("path="):]
+		}
+	}
+	want := pythonDir + string(os.PathListSeparator) + systemPath
+	if found != want {
+		t.Fatalf("child PATH = %q, want %q", found, want)
 	}
 }
 

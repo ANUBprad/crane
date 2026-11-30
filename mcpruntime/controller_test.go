@@ -56,6 +56,24 @@ func startController(t *testing.T, store *persistence.Store, root string) *Contr
 	return controller
 }
 
+func enableBuiltinForTest(t *testing.T, store *persistence.Store, controller *Controller) {
+	t.Helper()
+	record, err := store.GetMCPServer("crane-builtin")
+	if err != nil {
+		t.Fatalf("GetMCPServer(crane-builtin) error = %v", err)
+	}
+	record.Enabled = true
+	if err := store.UpsertMCPServer(record); err != nil {
+		t.Fatalf("enable built-in server: %v", err)
+	}
+	if err := controller.Configure([]persistence.MCPServerRecord{record}); err != nil {
+		t.Fatalf("configure built-in server: %v", err)
+	}
+	if err := controller.Connect(record.ID); err != nil {
+		t.Fatalf("connect built-in server: %v", err)
+	}
+}
+
 func invocationText(t *testing.T, result InvokeResult) string {
 	t.Helper()
 	invocation := result.Invocation
@@ -234,6 +252,7 @@ func TestControllerBuiltinRunPythonTimeoutIsFailedAndConsumesApproval(t *testing
 	t.Setenv("CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node,"+python)
 	store := newControllerStore(t)
 	controller := startController(t, store, root)
+	enableBuiltinForTest(t, store, controller)
 
 	arguments := map[string]any{
 		"code":            "import time\nprint('started', flush=True)\ntime.sleep(5)",
@@ -348,5 +367,8 @@ func TestEnsureBuiltinServerUsesAllowedConfiguration(t *testing.T) {
 	}
 	if len(record.Env) != 0 {
 		t.Fatalf("built-in env = %#v, want none", record.Env)
+	}
+	if record.Enabled {
+		t.Fatal("built-in server must be opt-in for autonomous task execution")
 	}
 }

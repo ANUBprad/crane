@@ -232,13 +232,16 @@ func (c *Controller) ensureBuiltinServer() {
 	// command. Storing an absolute interpreter path or "-m" would be rejected by
 	// the same configuration policy that constrains user-provided MCP servers.
 	rec := persistence.MCPServerRecord{
-		ID:                       builtinID,
-		Name:                     "CRANE Built-in Tools",
-		Transport:                "stdio",
-		Command:                  "python",
-		Args:                     []string{filepath.ToSlash(filepath.Join("crane", "mcp_runtime", "builtin_entry.py"))},
-		Env:                      map[string]string{},
-		Enabled:                  true,
+		ID:        builtinID,
+		Name:      "CRANE Built-in Tools",
+		Transport: "stdio",
+		Command:   "python",
+		Args:      []string{filepath.ToSlash(filepath.Join("crane", "mcp_runtime", "builtin_entry.py"))},
+		Env:       map[string]string{},
+		// Built-in tools include network access and code execution. They are
+		// available for explicit invocation but must not be silently enabled
+		// for autonomous task planning on a fresh installation.
+		Enabled:                  false,
 		ConnectTimeoutSeconds:    10,
 		InvocationTimeoutSeconds: 60,
 		Status:                   "registered",

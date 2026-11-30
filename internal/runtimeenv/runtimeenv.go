@@ -146,6 +146,12 @@ func Configure(cmd *exec.Cmd) {
 	environment := os.Environ()
 	if details.Python != "" {
 		environment = replaceEnv(environment, pythonEnv, details.Python)
+		// Trusted stdio helpers are allowlisted by command name (for example
+		// "python"). Prefer the private runtime so packaged installs never
+		// depend on an interpreter from the user's PATH.
+		if directory := filepath.Dir(details.Python); directory != "." && directory != "" {
+			environment = replaceEnv(environment, "PATH", prependPath(os.Getenv("PATH"), directory))
+		}
 	}
 	if details.Home != "" {
 		environment = replaceEnv(environment, pythonHomeEnv, details.Home)
