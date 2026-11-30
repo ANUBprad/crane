@@ -42,16 +42,16 @@ Hosted model providers or remote MCP endpoints are optional integrations. They m
 
 ## Project website and public installer
 
-The product website is deployed from `website/` through GitHub Pages:
-[CRANE website](https://anubprad.github.io/crane/).
+The website source in `website/` is intended for GitHub Pages at `https://anubprad.github.io/crane/`, but that URL is **not verified as live**. Do not claim it as an official install source until Pages is enabled and the deployment succeeds.
 
-Once a stable GitHub Release has been published, install the latest Windows x64 build from PowerShell:
+Publishing a tag (`vX.Y.Z`) triggers the Windows packaging and GitHub Release workflow. Until a stable release and controlled host are verified, install from a release directory you control:
 
 ```powershell
-irm https://anubprad.github.io/crane/install.ps1 | iex
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
+  -Action Install -ReleaseSource <release-directory>
 ```
 
-The bootstrap downloads the release assets from this repository, checks the release metadata, and invokes the existing checksum-verifying installer. Review [website/install.ps1](website/install.ps1) before running it. Releases are currently unsigned: SHA-256 verifies artifact integrity, not publisher authenticity. The command will fail safely until a stable release exists. A tagged release (`vX.Y.Z`) triggers the Windows packaging and GitHub Release workflow.
+Remote `http(s)` sources require `CRANE_ALLOW_REMOTE_RELEASE_SOURCE=1`. Releases are unsigned: SHA-256 verifies artifact integrity, not publisher authenticity. See [docs/installation.md](docs/installation.md).
 
 ## Windows installation and CLI commands
 
@@ -81,19 +81,27 @@ The installer verifies manifest/SHA-256 metadata, rejects tampered/unsupported a
 
 ### CLI commands
 
-The packaged `agent` launcher exposes the user-facing command set:
+The packaged `crane.cmd` launcher is the stable command name. `agent.cmd` remains as a compatibility alias and accepts the same commands.
 
 ```powershell
-agent                               # Start supervisor and local API (default)
-agent serve                         # Start supervisor and local API
-agent run "task"                    # Submit a task and print its ID
-agent status <task-id>              # Report persisted task status
-agent result <task-id>              # Print completed task result
-agent cancel <task-id>              # Request task cancellation
-agent doctor                        # Report runtime/installation health
-agent update -source <dir-or-url> [-version <version>]
-agent uninstall [--remove-data --confirm REMOVE-CRANE-DATA]
+crane version                       # Print version and build metadata
+crane doctor                        # Report runtime/installation health
+crane init                          # Create or migrate secret-free user configuration
+crane start [--timeout <seconds>]   # Start the supervisor and local API
+crane stop [--timeout <seconds>]    # Gracefully stop the supervisor
+crane status                        # Report supervisor/runtime/persistence health
+crane models                        # List real Ollama discoveries
+crane mcp list|add|remove           # Manage MCP server registrations
+crane tasks list|show <task-id>     # Inspect persisted tasks
+crane run "task"                    # Submit a task and follow live progress
+crane status <task-id>              # Report persisted task status
+crane result <task-id>              # Print completed task result
+crane cancel <task-id>              # Request task cancellation
+crane update -source <dir-or-url> [-version <version>]
+crane uninstall [--remove-data --confirm REMOVE-CRANE-DATA]
 ```
+
+See [docs/cli.md](docs/cli.md) for flags and [docs/quick-start.md](docs/quick-start.md) for a first-run walkthrough.
 
 Development/source commands also include:
 
@@ -195,17 +203,24 @@ Run tests relevant to the behavior you changed. Do not claim a test passed unles
 
 The following are intentionally **not** claimed as complete:
 
-- **Clean-machine Windows acceptance:** no verified clean Windows 10/11 x64 acceptance on machines without dev toolchains/repo dependencies.
+- **Clean-machine Windows acceptance:** no verified clean physical Windows 10/11 x64 acceptance. Isolated minimal-`PATH` acceptance passed, but GitHub-hosted and dev-host evidence is not a substitute for clean physical machines.
 - **Authenticode/code signing:** manifests/artifacts are currently unsigned/unverified; checksum validation is not code-signature verification.
 - **Official release host:** no verified controlled official download domain/hosted release channel. Release source must be explicitly provided and controlled.
 - **Cross-environment reproducibility:** `windows-2022` and `windows-2025` GitHub-hosted builds produced 7 byte-for-byte identical release artifacts; physical Windows 10/11 cross-machine evidence is still external.
-- **Packaged upgrade/rollback evidence:** best-effort packaged upgrade/rollback checks exist, but same-commit true upgrade/rollback proof may be environment-limited; report limitations explicitly.
+- **Packaged upgrade/rollback evidence:** the isolated acceptance harness now exercises 0.1.0 → 0.1.1 update, rollback, failed-update recovery, data preservation, and confirmed data removal. Historical packaged upgrades from older schemas remain unproven.
 - **Production readiness:** external side-effect ambiguity, timeout/concurrency saturation, packaged non-idempotent replay prevention, and full clean-machine security acceptance remain active validation areas.
 
 ## Documentation
 
 | Document | Purpose |
 |---|---|
+| [docs/installation.md](docs/installation.md) | Windows installation, verification, and installed layout |
+| [docs/quick-start.md](docs/quick-start.md) | First-run walkthrough |
+| [docs/configuration.md](docs/configuration.md) | Config file, environment precedence, and providers |
+| [docs/cli.md](docs/cli.md) | CLI command reference |
+| [docs/mcp-setup.md](docs/mcp-setup.md) | MCP registration, policy, approvals, and built-in tools |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Common failures and safe diagnostics |
+| [docs/upgrade-and-backup.md](docs/upgrade-and-backup.md) | Upgrade, rollback, backup, and uninstall |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System boundaries, component ownership, and flow |
 | [PRODUCT_REQUIREMENTS.md](PRODUCT_REQUIREMENTS.md) | Product scope and requirements |
 | [TECHNICAL_SPECIFICATION.md](TECHNICAL_SPECIFICATION.md) | Technical contracts and runtime constraints |

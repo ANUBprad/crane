@@ -8,14 +8,15 @@ This is a per-user PowerShell bootstrapper, not an MSI or graphical installer.
 
 ## Current status
 
-**As of release code HEAD `07f0c84ddc077136529bfff09c8991b22854c967` (Windows CI run [45255583424](https://github.com/ANUBprad/crane/actions/runs/45255583424), success, completed `2026-11-23T20:17:45Z`).**
+**As of source HEAD `a1716cb07737f31fab4c23113445a529625f237b`; release payloads were rebuilt from source commit `df8bb0905b56fb3086011ac263fd37743443d676` with installer scripts byte-identical to this HEAD.**
 
 Implemented:
 
 - `scripts/build-release.ps1` builds versioned Windows x64 release directories with tracked app staging, a private Python embeddable runtime, pinned hashed dependencies, deterministic ZIP/manifest/SHA256SUMS generation, and explicit `signature.scheme=none`/`signature.status=unverified` metadata.
 - `scripts/install.ps1` performs verified Install/Update/Rollback from a local directory or an explicitly allowed `http(s)` source. Remote sources require `CRANE_ALLOW_REMOTE_RELEASE_SOURCE=1`; local sources and the website bootstrap use a local verified directory. It validates manifest/SHA256SUMS, file hashes, platform metadata, and signature state before staging/switching; it rejects unverifiable authentic signatures. Updates stage and switch version pointers, then health-check the new version and restore the previous pointer on failure.
 - `scripts/uninstall.ps1` runs detached, removes install/PATH entries, preserves `%LOCALAPPDATA%\CRANE` data by default, and removes data only with `-RemoveData -Confirm REMOVE-CRANE-DATA`.
-- `scripts/acceptance-windows.ps1` provides an isolated lifecycle harness (install, version/doctor smoke, basic task/result, upgrade, rollback, uninstall/data preservation, PATH, integrity/failure cases). It mutates process LOCALAPPDATA and, for one check, the real user PATH with restore in `finally`; run it only on a machine where that is acceptable.
+- The payload and installer write `bin\crane.cmd`, a stable launcher that follows `current.txt`. `agent.cmd` remains for compatibility.
+- `scripts/acceptance-windows.ps1` provides an isolated lifecycle harness (install, version/doctor/init smoke, real task/result, supervisor status/start/stop, MCP/models/tasks CLI checks, upgrade, rollback, uninstall/data preservation, PATH, integrity/failure cases, and SBOM checks). It mutates process LOCALAPPDATA and, for one check, the real user PATH with restore in `finally`; run it only on a machine where that is acceptable.
 - `scripts/test-release-reproducibility.ps1` compares two independent builds with identical declared inputs and checks byte-for-byte ZIP/manifest/SHA256SUMS equality.
 - `scripts/generate-sbom.py` emits a deterministic CycloneDX 1.5 inventory; release builds list it as an authenticated `sbom` artifact, and both installers require it.
 
@@ -26,6 +27,7 @@ Validated by current repository evidence:
 - The `windows-2022` job compared seven release artifacts against the `windows-2025` build and reported `CROSS-ENV RESULT=PASS`; payload SHA-256 `3da1c021cdc2e744e15ce03a5e1d7ec84cd8e07dc112cb701aa92c6bacce90c4`.
 - Artifact [`crane-windows-ci-55`](https://github.com/ANUBprad/crane/actions/runs/45255583424/artifacts/14858007684) is 150,073,641 bytes; uploaded ZIP SHA-256 `ac451412083eb08b4f493fb7dff8700bcc0a276a48a6cab9bf4fa0474bb6c0e0`.
 - A local Windows 11 x64 release build produced a CycloneDX 1.5 SBOM with 82 components (57 PyPI, 25 Go); every manifest artifact (including `sbom.cdx.json`) matched its manifest and `SHA256SUMS.txt` hash. An isolated install with `CRANE_SKIP_PATH_UPDATE=1` left the user PATH unchanged, and removing the `sbom` artifact made the installer fail closed.
+- A current local isolated run against rebuilt `0.1.0`/`0.1.1`/`0.1.2` payloads with `-MinimalEnvironment` reported `ACCEPTANCE RESULT: ALL ISOLATED CHECKS PASSED`. Evidence log: `%TEMP%\crane-acceptance-4636cda3\acceptance.log`. This run included `crane version`, `crane init`, supervisor status/stop/start, `crane tasks list/show`, `crane mcp list`, `crane models`, update, rollback, uninstall/data preservation, confirmed data removal, failed-update recovery, PATH, tamper, and SBOM checks with no `go`, `python`, `node`, or `npm` on `PATH`.
 
 Not validated / external blockers:
 
@@ -97,7 +99,8 @@ Executables and runtime are separated from user data.
 ```text
 %LOCALAPPDATA%\Programs\CRANE\
   bin\
-    agent.cmd                       # stable launcher
+    crane.cmd                       # stable launcher
+    agent.cmd                       # compatibility launcher
     install.ps1
     uninstall.ps1
   versions\
@@ -125,16 +128,24 @@ The installer adds `%LOCALAPPDATA%\Programs\CRANE\bin` to the user PATH. `CRANE_
 ## Commands
 
 ```powershell
-agent                               # start/attach the local supervisor and API
-agent run "do the task"
-agent status <task-id>
-agent result <task-id>
-agent cancel <task-id>
-agent doctor
-agent update -source <dir-or-url> [-version <version>]
-agent uninstall
-agent uninstall --remove-data --confirm REMOVE-CRANE-DATA
+crane version
+crane doctor
+crane init
+crane start [--timeout <seconds>]
+crane stop [--timeout <seconds>]
+crane status                        # supervisor health; use crane status <task-id> for a task
+crane models
+crane mcp list|add|remove
+crane tasks list|show <task-id>
+crane run "do the task"
+crane result <task-id>
+crane cancel <task-id>
+crane update -source <dir-or-url> [-version <version>]
+crane uninstall
+crane uninstall --remove-data --confirm REMOVE-CRANE-DATA
 ```
+
+`agent.cmd` accepts the same command set. See [docs/cli.md](docs/cli.md).
 
 PowerShell equivalents:
 

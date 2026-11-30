@@ -17,13 +17,13 @@ Use maintained SDKs/adapters where practical, including the Python MCP SDK and L
 
 ## Runtime process model
 
-- `agent.exe` is the user-facing entry point.
-- The Go supervisor handles CLI commands and manages background execution.
-- Python is packaged as an application runtime; system Python is not a user prerequisite.
-- Runtime ownership, health checks, shutdown and stale-process handling must be explicit.
-- Prefer per-user operation without administrator privileges.
+- `crane.cmd` is the stable user-facing launcher; `agent.cmd` and `agent.exe` remain compatibility entry points.
+- The Go supervisor owns background execution and the fixed loopback API. CLI commands use that API or the SQLite store instead of creating a second management path.
+- Python is packaged as an application runtime; system Python is not a user prerequisite. The private Python directory is prepended to child `PATH`.
+- Runtime ownership, health checks, graceful shutdown and stale-process handling are explicit. `crane start` refuses duplicate supervisors; `crane stop` uses authenticated `POST /v1/shutdown`.
+- Installation is per-user and does not require administrator privileges.
 
-Implemented development behavior: `agent` and `agent serve` start the supervisor and the fixed `127.0.0.1:8787` API. Health uses a bounded `python -m crane.python_runtime --health` probe, with `CRANE_PYTHON` and `CRANE_PYTHON_HOME` overrides for development. Packaged Python remains a target, not a current deliverable.
+Implemented packaged behavior: `crane` commands and `agent`/`agent serve` start the supervisor and the fixed `127.0.0.1:8787` API. Health uses a bounded Python probe, with `CRANE_PYTHON` and `CRANE_PYTHON_HOME` overrides for development. The private runtime is delivered in versioned release payloads.
 
 ## MCP behavior
 
@@ -80,7 +80,7 @@ Store large artifacts in CRANE-managed files when appropriate. Validate managed 
 
 The optional desktop application is located at `apps/desktop` and uses Electron + React/TypeScript. Electron main-process privileges are isolated from the renderer. Context isolation, sandboxing and web security are enabled; Node integration is disabled. The preload bridge exposes only `getAppInfo`, `getHealth`, `getTasks`, `getTask`, `submitTask`, `cancelTask` and `subscribeTaskEvents`. The renderer cannot read SQLite, access arbitrary filesystem paths, launch shell commands, receive the installation token, or issue arbitrary HTTP requests. Event subscriptions are stream-ID bound and unsubscribed when their channel is destroyed.
 
-The main process reads the protected token through the trusted `agent api-token` command, caches it in memory, retries once with a fresh token after `401`, and calls only the fixed loopback API. The desktop client reports real health, persisted tasks, task details, submission/cancellation outcomes, replayable live events, and explicit disconnected/recovering/error states; it never invents runtime status. MCP servers and approvals remain unavailable because the backend API does not expose them. Do not add a cloud relay or telemetry path.
+The main process reads the protected token through the trusted `agent api-token` command, caches it in memory, retries once with a fresh token after `401`, and calls only the fixed loopback API. The desktop client reports real health, persisted tasks, task details, submission/cancellation outcomes, replayable live events, and explicit disconnected/recovering/error states; it never invents runtime status. The backend API exposes MCP management and approval routes, but the desktop renderer does not yet provide MCP management screens. Do not add a cloud relay or telemetry path.
 
 ## Local API and IPC
 
@@ -89,14 +89,14 @@ Implemented v1 behavior:
 - The API binds only to `127.0.0.1:8787`. Host configuration and all-interface binding are rejected.
 - Requests require an `Authorization: Bearer <token>` header. The 256-bit token is stored on Windows with DPAPI and verified in constant time.
 - Protected token state is reloaded on every request, so CLI rotation or revocation affects a running server immediately.
-- `GET` is accepted for reads and event streams; `POST` is accepted for task admission and cancellation. Unexpected methods, query strings, request bodies, transfer-encoded bodies, malformed task IDs and bodies over 1 MiB are rejected where they are not part of the endpoint contract.
+- Methods, query strings, bodies, transfer encodings, IDs, and paths are validated per endpoint. Bodies over 1 MiB and task inputs over 64 KiB are rejected.
 - Task admission accepts a strict JSON object `{"id":"...","input":"..."}` with a safe 1–200 character ID and a non-empty input up to 64 KiB. Duplicate IDs are rejected before any task record is created.
 - Cancellation accepts no query string or body and returns the supervisor-confirmed terminal task record.
 - Normal responses are JSON with `Content-Type: application/json` and `X-Content-Type-Options: nosniff`. Success uses `{"data":...}`; errors use `{"error":{"code":"...","message":"..."}}`.
-- Error codes include `unauthorized`, `bad_request`, `method_not_allowed`, `not_found`, `request_too_large`, `persistence_unavailable`, `task_already_exists`, `task_control_unavailable`, `task_admission_unavailable`, `task_cancel_unavailable`, `event_stream_unavailable` and `streaming_unavailable`.
-- Shutdown is bounded and clean. HTTP liveness alone never reports readiness.
+- Errors use stable codes such as `unauthorized`, `bad_request`, `method_not_allowed`, `not_found`, `request_too_large`, `persistence_unavailable`, `task_already_exists`, `task_control_unavailable`, `task_admission_unavailable`, `task_cancel_unavailable`, `event_stream_unavailable` and `streaming_unavailable`.
+- `POST /v1/shutdown` is authenticated and single-use per server instance; it calls the supervisor-owned graceful shutdown path. HTTP liveness alone never reports readiness.
 
-Implemented endpoints:
+Implemented endpoint groups:
 
 | Method | Path | Result |
 |---|---|---|
@@ -106,50 +106,64 @@ Implemented endpoints:
 | `POST` | `/v1/tasks` | Durable admission; `201` with the queued task, or `409` on duplicate ID |
 | `POST` | `/v1/tasks/{id}/cancel` | Supervisor-confirmed cancellation result |
 | `GET` | `/v1/tasks/{id}/events?cursor=<id>` | Authenticated SSE snapshot followed by persisted/live events; also accepts `Last-Event-ID` |
+| `POST` | `/v1/shutdown` | Single-use graceful supervisor shutdown |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/v1/mcp/status`, `/v1/mcp/servers`, `/v1/mcp/servers/{id}[/connect\|/disconnect\|/discover\|/tools]`, `/v1/mcp/invoke`, `/v1/mcp/invocations`, `/v1/mcp/approvals`, `/v1/mcp/approvals/{id}` | MCP status, registration, enable/disable, connect/discover, tools, invocation, durable records, and exact-action approval decisions |
 
-Disconnecting an event stream never cancels a task. Replaying with a cursor returns only event IDs greater than the cursor. Raw task input is deliberately omitted from task responses. MCP management and approval operations are not implemented. Do not treat CORS as access control.
+Disconnecting an event stream never cancels a task. Replaying with a cursor returns only event IDs greater than the cursor. Raw task input is deliberately omitted from task responses. MCP responses expose environment key names only, never values. Do not treat CORS as access control.
 
-## CLI contract (implemented and proposed)
-
-Implemented development commands:
+## CLI contract (implemented)
 
 ```text
-agent
-agent serve
-agent --version
-agent api-token [--rotate | --revoke]
-agent task create --id <id> --input <text>
-agent doctor
+crane version
+crane doctor [--output text|json]
+crane init [--output text|json]
+crane start [--timeout <seconds>]
+crane stop [--timeout <seconds>]
+crane status [--output text|json]
+crane models [--output text|json]
+crane mcp list [--output text|json]
+crane mcp add --id <id> --transport stdio|streamable_http ...
+crane mcp remove <server-id>
+crane tasks list [--output text|json]
+crane tasks show <task-id>
+crane run <task> [--output text|json]
+crane create <objective> --workspace <dir>
+crane chat [--list|--resume <id>|--history <id>] [--limit <n>]
+crane status <task-id> [--output text|json]
+crane result <task-id> [--output text|json]
+crane cancel <task-id>
+crane auth <login|status|logout>
+crane api-token [--rotate|--revoke]
+crane task create --id <id> --input <text>
+crane update -source <dir-or-url> [-version <version>]
+crane uninstall [--remove-data --confirm REMOVE-CRANE-DATA]
 ```
 
-The original proposed contract below remains planned:
+`agent` accepts the same command set for compatibility. Commands exit `0` on success and `1` with a `CRANE: ...` stderr message on failure. `crane status` without a task ID exits non-zero when no supervisor is running. See [docs/cli.md](docs/cli.md).
+
+## Configuration layout
+
+Installed binaries and user data are separate:
 
 ```text
-agent
-agent run <task>
-agent status <task-id>
-agent result <task-id>
-agent cancel <task-id>
-agent logs <task-id> [--follow] [--verbose]
-agent mcp list
-agent update
-agent uninstall
-```
+%LOCALAPPDATA%\\Programs\\CRANE\\
+  bin\\crane.cmd, bin\\agent.cmd
+  versions\\<version>\\agent.exe, install.json, runtime\\
+  current.txt, previous.txt, staging\\
 
-These proposed command names/flags remain provisional.
-
-## Configuration layout (proposed)
-
-Current local paths:
-
-```text
 %LOCALAPPDATA%\\CRANE\\
-  auth\\
-    token.json       # DPAPI-protected token blob and revoked token hashes
-  crane.db           # SQLite task state
+  config\\config.json             # non-secret schema_version/provider/model/ollama_host
+  config\\config.template.json
+  config\\config.json.bak         # written only when migrating a legacy config
+  data\\crane.db                  # SQLite task, MCP, approval and checkpoint state
+  auth\\token.json                # DPAPI-protected token blob and revoked token hashes
+  logs\\
+  mcp\\
+  tmp\\
+  cache\\
 ```
 
-The broader `config/`, `logs/`, `artifacts/`, `runtimes/`, `downloads/` and `backups/` layout remains proposed. Keep executable/runtime files separate from user data. The installation token uses Windows DPAPI; never store raw secrets in ordinary config files.
+`crane init` creates the template and active config, never overwrites a current-version config, and rejects future schema versions. Secret-like config keys are rejected recursively. Explicit environment variables override config defaults. The installation token uses Windows DPAPI; never store raw secrets in ordinary config files. See [docs/configuration.md](docs/configuration.md).
 
 Python runtime environment:
 
@@ -164,6 +178,10 @@ Python runtime environment:
 | `CRANE_OLLAMA_INVOKE_TIMEOUT_SECONDS` | Ollama chat invocation timeout; default `180`, maximum `300` |
 | `CRANE_OLLAMA_NUM_CTX` | Context size passed to `ChatOllama` as `num_ctx`; default `4096`, maximum `131072` |
 | `CRANE_ALLOW_REMOTE_OLLAMA` | Must be truthy to authorize a non-loopback `OLLAMA_HOST`; task text is never sent to a remote endpoint implicitly |
+| `CRANE_MCP_ALLOWED_COMMANDS` | Comma-separated stdio executable allowlist; default `python,pythonw,node` |
+| `CRANE_INSTALL_ROOT` | Install root override used by lifecycle scripts and tests |
+| `CRANE_RELEASE_SOURCE` | Default release source for `crane update` |
+| `CRANE_ALLOW_REMOTE_RELEASE_SOURCE` | Must be `1` before an `http(s)` release source is accepted |
 
 ## Error model
 

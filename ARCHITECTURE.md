@@ -61,7 +61,7 @@ flowchart TB
     GRAPH <--> PROTO
 ```
 
-The diagram reflects the implemented logical architecture. The CLI starts the real supervisor, MCP daemon controller and authenticated loopback API. Task execution, MCP discovery/invocation, approval gating and recovery behavior are covered by real local integration tests and Windows CI. Unsigned Windows release build/install/update/rollback/uninstall scripts and isolated acceptance/reproducibility harnesses are implemented. Clean physical Windows 10/11 x64 acceptance, Authenticode signing/publisher authenticity, controlled official hosting/domain, and cross-environment reproducibility remain unverified or external blockers.
+The diagram reflects the implemented logical architecture. The CLI starts the real supervisor, MCP daemon controller and authenticated loopback API. Task execution, MCP discovery/invocation, approval gating and recovery behavior are covered by real local integration tests and Windows CI. Unsigned Windows release build/install/update/rollback/uninstall scripts and isolated acceptance/reproducibility harnesses are implemented; the current isolated harness passed with no host `go`, `python`, `node`, or `npm` on `PATH`. Clean physical Windows 10/11 x64 acceptance, Authenticode signing/publisher authenticity, controlled official hosting/domain, and physical cross-machine reproducibility remain unverified or external blockers.
 
 ## 4. Component responsibilities
 
@@ -75,10 +75,14 @@ Intended responsibilities:
 - Expose diagnostics without requiring a graphical interface.
 
 Current implementation:
+- Packaged installs expose a stable `crane.cmd` launcher that follows `current.txt`; `agent.cmd` remains a compatibility alias.
 - Default invocation and `serve` start the supervisor and fixed loopback API.
 - `api-token` provides trusted retrieval, rotation and permanent revocation of the protected installation token.
+- `init` creates or migrates a secret-free per-user config with a template and migration backup.
+- `start`, `stop`, and bare `status` manage or inspect the supervisor. `start` refuses duplicate supervisors; `stop` requests graceful shutdown through the authenticated API rather than killing processes.
+- `models` reports real Ollama discoveries. `mcp list|add|remove` and `tasks list|show` read or mutate state through the supervisor-owned authenticated API.
 - `task create --id ... --input ...` persists a queued task record; raw input is not returned by the API.
-- `run`, `status`, `result`, and `cancel` provide the durable task command set; `doctor` reports real runtime, SQLite, MCP, Ollama, and installation health.
+- `run`, `status <task-id>`, `result`, and `cancel` provide the durable task command set; `doctor` reports real runtime, SQLite, MCP, Ollama, and installation health.
 - `update` and `uninstall` invoke verified, detached PowerShell lifecycle scripts from a packaged installation.
 
 ### 4.2 Go supervisor — `supervisor`
@@ -200,7 +204,13 @@ On Windows, a 256-bit random installation token is protected with DPAPI (`CryptP
 
 ### 4.10 Local API — `localapi`
 
-The Go-owned API binds only to `127.0.0.1:8787`; there is no host configuration and no all-interface mode. It reloads protected token state on every request, so CLI rotation or revocation affects a running server immediately. Versioned `/v1` endpoints provide health, task list/detail, durable admission, cancellation, authenticated SSE event replay, and MCP status/server/connect/disconnect/discover/tools/invoke/invocations/approvals management. MCP responses expose environment key names only, never values. Requests use a 1 MiB request bound and a 64 KiB task-input bound, with strict path/query/body validation, consistent `{"data":...}` / `{"error":...}` JSON envelopes, and `nosniff` responses. Health reports supervisor state, Python runtime probe result, persistence health and overall readiness separately.
+The Go-owned API binds only to `127.0.0.1:8787`; there is no host configuration and no all-interface mode. It reloads protected token state on every request, so CLI rotation or revocation affects a running server immediately. Versioned `/v1` endpoints provide health, task list/detail, durable admission, cancellation, authenticated SSE event replay, MCP status/server/connect/disconnect/discover/tools/invoke/invocations/approvals management, and single-use authenticated `POST /v1/shutdown` wired to the supervisor's graceful shutdown path. MCP responses expose environment key names only, never values. Requests use a 1 MiB request bound and a 64 KiB task-input bound, with strict path/query/body validation, consistent `{"data":...}` / `{"error":...}` JSON envelopes, and `nosniff` responses. Health reports supervisor state, Python runtime probe result, persistence health and overall readiness separately.
+
+### 4.11 Per-user configuration — `internal/runtimeenv`
+
+The stable config file is `%LOCALAPPDATA%\CRANE\config\config.json`, with `config.template.json` as a generated non-secret example. `crane init` creates the template and active config, preserves current-version configs, migrates legacy unversioned configs after writing `config.json.bak`, and rejects unknown future schema versions. Secret-like keys are rejected recursively; credentials are never stored in this file.
+
+`ApplyConfig` exports `provider`, `model`, and `ollama_host` as defaults for `CRANE_MODEL_PROVIDER`, `CRANE_MODEL`, and `OLLAMA_HOST`. Explicit environment variables always win. Packaged child processes also receive the private Python directory first on `PATH` so allowlisted stdio helpers resolve the bundled interpreter instead of a host Python.
 
 ## 5. Task execution flow
 
@@ -295,7 +305,8 @@ Packaged Windows installation root (separate from user data):
 
 ```text
 %LOCALAPPDATA%\\Programs\\CRANE\\
-  bin\\agent.cmd                  # stable launcher
+  bin\\crane.cmd                  # stable launcher
+  bin\\agent.cmd                  # compatibility launcher
   bin\\install.ps1
   bin\\uninstall.ps1
   versions\\<version>\\agent.exe
@@ -310,7 +321,8 @@ Per-user data root on Windows:
 
 ```text
 %LOCALAPPDATA%\\CRANE\\
-  config\\
+  config\\config.json             # non-secret provider/model/endpoint defaults
+  config\\config.template.json
   data\\crane.db                  # SQLite task state
   auth\\token.json                # DPAPI-protected blob and revoked token hashes
   logs\\
