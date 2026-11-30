@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+import httpx
 import jsonschema
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -385,6 +386,28 @@ def _http_auth_headers(config: MCPServerConfig) -> Optional[Dict[str, str]]:
     return {"Authorization": f"Bearer {token}"}
 
 
+async def _preflight_http_auth(
+    config: MCPServerConfig, headers: Optional[Dict[str, str]]
+) -> None:
+    """Detect HTTP auth rejection before an MCP session is initialized.
+
+    The MCP SDK wraps transport failures in anyio cancel scopes, which can hide
+    a 401/403 from the session lifecycle. A bounded unauthenticated-safe probe
+    keeps auth failures explicit without exposing response details.
+    """
+    timeout = httpx.Timeout(max(1.0, min(30.0, config.connect_timeout_seconds)))
+    try:
+        async with create_mcp_http_client(headers=headers, timeout=timeout) as client:
+            response = await client.get(config.url)
+    except Exception:  # transport failures are normalized by the session path
+        return
+    if response.status_code in {401, 403}:
+        raise MCPError(
+            "mcp_authentication_failed",
+            "MCP endpoint rejected the configured credentials",
+        )
+
+
 @dataclass
 class MCPToolRecord:
     server_id: str
@@ -679,9 +702,14 @@ class MCPManager:
                 timeout=config.connect_timeout_seconds,
             )
         except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalized at the boundary
+            # A cancelled task group can surface as CancelledError before the
+            # worker's real startup exception. Prefer the stored root cause so
+            # auth and transport failures keep their safe classification.
+            startup_error = managed.startup_error
+            effective = startup_error if startup_error is not None else exc
             await self._disconnect_locked(managed)
-            managed.last_error = redact(str(exc))
-            raise self._normalize_error(exc, "mcp_connect_failed") from exc
+            managed.last_error = redact(str(effective))
+            raise self._normalize_error(effective, "mcp_connect_failed") from exc
         if managed.startup_error is not None:
             exc = managed.startup_error
             await self._disconnect_locked(managed)
@@ -708,6 +736,7 @@ class MCPManager:
                 else:
                     http_client = None
                     headers = _http_auth_headers(config)
+                    await _preflight_http_auth(config, headers)
                     if headers is not None:
                         http_client = create_mcp_http_client(headers=headers)
                         await stack.enter_async_context(http_client)

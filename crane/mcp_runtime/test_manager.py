@@ -16,6 +16,7 @@ from crane.mcp_runtime import (
     POLICY_ALLOWED,
     POLICY_APPROVAL_REQUIRED,
     _http_auth_headers,
+    _preflight_http_auth,
     action_fingerprint,
 )
 
@@ -388,6 +389,44 @@ class HTTPAuthConfigurationTest(unittest.TestCase):
         normalized = MCPManager._normalize_error(_HTTPStatusError(), "mcp_invocation_failed")
         self.assertEqual(normalized.code, "mcp_authentication_failed")
         self.assertNotIn("127.0.0.1", normalized.message)
+
+    def test_http_preflight_maps_auth_rejection_before_session_start(self) -> None:
+        class _Response:
+            def __init__(self, status_code: int) -> None:
+                self.status_code = status_code
+
+        class _Client:
+            def __init__(self, status_code: int) -> None:
+                self.status_code = status_code
+
+            async def __aenter__(self) -> "_Client":
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def get(self, url: str) -> _Response:
+                return _Response(self.status_code)
+
+        config = MCPServerConfig.from_dict({
+            "server_id": "http-preflight",
+            "name": "HTTP Preflight",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8788/mcp",
+        })
+        with mock.patch(
+            "crane.mcp_runtime.create_mcp_http_client",
+            return_value=_Client(403),
+        ):
+            with self.assertRaises(MCPError) as raised:
+                asyncio.run(_preflight_http_auth(config, None))
+        self.assertEqual(raised.exception.code, "mcp_authentication_failed")
+
+        with mock.patch(
+            "crane.mcp_runtime.create_mcp_http_client",
+            return_value=_Client(405),
+        ):
+            asyncio.run(_preflight_http_auth(config, None))
 
     def test_sdk_task_group_auth_failure_is_normalized(self) -> None:
         class _HTTPStatusError(Exception):
