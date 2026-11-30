@@ -244,6 +244,13 @@ finally {
 }
 
 Write-Step 'Creating release artifacts'
+$craneShim = @'
+@echo off
+setlocal EnableExtensions
+"%~dp0agent.exe" %*
+exit /b %ERRORLEVEL%
+'@
+[IO.File]::WriteAllText((Join-Path $stage 'crane.cmd'), $craneShim + "`r`n", [Text.Encoding]::ASCII)
 Get-ChildItem -LiteralPath $stage -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem -LiteralPath $stage -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.pyc', '.pyo' } | Remove-Item -Force
 $fixedTimestamp = [datetime]'1980-01-01T00:00:00Z'

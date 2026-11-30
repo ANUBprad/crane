@@ -409,6 +409,7 @@ function Assert-StagedPayload([object]$manifest, [string]$stagedDirectory) {
     $version = [string](Get-Field $manifest 'version')
     foreach ($relative in @(
         'agent.exe',
+        'crane.cmd',
         'install.json',
         'runtime\python\python.exe',
         'runtime\app\crane\python_runtime\__main__.py',
@@ -529,6 +530,21 @@ if not defined CRANE_VERSION (
 exit /b %ERRORLEVEL%
 '@
     [IO.File]::WriteAllText((Join-Path $root 'bin\agent.cmd'), $content + "`r`n", [Text.Encoding]::ASCII)
+
+    $craneContent = @'
+@echo off
+setlocal EnableExtensions
+for %%I in ("%~dp0..") do set "CRANE_INSTALL_ROOT=%%~fI"
+set "CRANE_VERSION="
+for /f "usebackq delims=" %%V in ("%CRANE_INSTALL_ROOT%\current.txt") do set "CRANE_VERSION=%%V"
+if not defined CRANE_VERSION (
+  echo CRANE: active version pointer is missing or invalid 1>&2
+  exit /b 1
+)
+"%CRANE_INSTALL_ROOT%\versions\%CRANE_VERSION%\agent.exe" %*
+exit /b %ERRORLEVEL%
+'@
+    [IO.File]::WriteAllText((Join-Path $root 'bin\crane.cmd'), $craneContent + "`r`n", [Text.Encoding]::ASCII)
 }
 
 function Write-LifecycleScripts([string]$root, [object]$artifactPaths) {

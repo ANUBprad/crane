@@ -70,6 +70,7 @@ try {
     $env:CRANE_RELEASE_SOURCE = $release010
     $installRoot = Join-Path $fakeLocal 'Programs\CRANE'
     $agentCmd = Join-Path $installRoot 'bin\agent.cmd'
+    $craneCmd = Join-Path $installRoot 'bin\crane.cmd'
     $dataRoot = Join-Path $fakeLocal 'CRANE'
 
     Write-Result "Test root: $testRoot"
@@ -84,6 +85,14 @@ try {
 
     $versionResult = Invoke-Native $agentCmd @('--version')
     Assert-Step ($versionResult.Output -match '0\.1\.0') 'Installed agent reports version 0.1.0'
+    Assert-Step (Test-Path -LiteralPath $craneCmd) 'Fresh install created bin\\crane.cmd'
+    $craneVersion = Invoke-Native $craneCmd @('version')
+    Assert-Step ($craneVersion.Output -match '0\.1\.0') 'crane version reports the installed release'
+
+    $init = Invoke-Native $craneCmd @('init')
+    Assert-Step ($init.Output -match 'CRANE first-run setup') 'crane init completed first-run setup'
+    Assert-Step (Test-Path -LiteralPath (Join-Path $dataRoot 'config\config.json')) 'crane init created user configuration'
+    Assert-Step (Test-Path -LiteralPath (Join-Path $dataRoot 'config\config.template.json')) 'crane init created a configuration template'
 
     $doctor = Invoke-Native $agentCmd @('doctor')
     foreach ($line in @('Active release: yes', 'Python runtime available: yes', 'SQLite available: yes', 'MCP modules available: yes', 'Installed release: 0.1.0')) {
@@ -112,6 +121,26 @@ try {
     $doctorLive = Invoke-Native $agentCmd @('doctor')
     Assert-Step ($doctorLive.Output -match 'MCP supervisor reachable: yes') 'Doctor reports live MCP controller after task execution'
 
+    $supervisorStatus = Invoke-Native $craneCmd @('status')
+    Assert-Step ($supervisorStatus.Output -match 'Supervisor: yes') 'crane status reports a live supervisor'
+    $tasksList = Invoke-Native $craneCmd @('tasks', 'list')
+    Assert-Step ($tasksList.Output -match [regex]::Escape($taskId)) 'crane tasks list shows the persisted task'
+    $tasksShow = Invoke-Native $craneCmd @('tasks', 'show', $taskId)
+    Assert-Step ($tasksShow.Output -match 'Status: succeeded') 'crane tasks show reads the persisted task'
+    $mcpList = Invoke-Native $craneCmd @('mcp', 'list')
+    Assert-Step ($mcpList.Output -match 'transport=|No MCP servers registered') 'crane mcp list returns a real server summary'
+    $modelsOutput = (& $craneCmd @('models') 2>&1) -join [Environment]::NewLine
+    Assert-Step ($modelsOutput -match 'Provider:|Ollama reachable:') 'crane models reports real Ollama discovery state'
+
+    $stop = Invoke-Native $craneCmd @('stop')
+    Assert-Step ($stop.Output -match 'supervisor stopped') 'crane stop shut down the supervisor gracefully'
+    $stoppedOutput = (& $craneCmd @('status') 2>&1) -join [Environment]::NewLine
+    Assert-Step ($LASTEXITCODE -ne 0 -and $stoppedOutput -match 'not running') 'crane status reports a stopped supervisor'
+    $restart = Invoke-Native $craneCmd @('start')
+    Assert-Step ($restart.Output -match 'supervisor started') 'crane start restarted the supervisor'
+    $restartedStatus = Invoke-Native $craneCmd @('status')
+    Assert-Step ($restartedStatus.Output -match 'Supervisor: yes') 'crane status confirms the restarted supervisor'
+
     $sentinel = Join-Path $dataRoot 'data\acceptance-sentinel.txt'
     Set-Content -LiteralPath $sentinel -Value 'preserve-me'
     $tokenPath = Join-Path $dataRoot 'auth\token.json'
@@ -127,6 +156,8 @@ try {
 
     $updatedVersion = Invoke-Native $agentCmd @('--version')
     Assert-Step ($updatedVersion.Output -match '0\.1\.1') 'Installed agent reports version 0.1.1 after update'
+    $craneUpdatedVersion = Invoke-Native $craneCmd @('version')
+    Assert-Step ($craneUpdatedVersion.Output -match '0\.1\.1') 'crane launcher follows the active version after update'
     $updatedStatus = Invoke-Native $agentCmd @('status', $taskId)
     Assert-Step ($updatedStatus.Output -match 'Status: succeeded') 'Task history survived the update'
 
@@ -136,6 +167,8 @@ try {
     Assert-Step ((Get-Content -LiteralPath $sentinel) -eq 'preserve-me') 'Rollback preserved user data'
     $rolledBackVersion = Invoke-Native $agentCmd @('--version')
     Assert-Step ($rolledBackVersion.Output -match '0\.1\.0') 'Installed agent reports version 0.1.0 after rollback'
+    $craneRolledBackVersion = Invoke-Native $craneCmd @('version')
+    Assert-Step ($craneRolledBackVersion.Output -match '0\.1\.0') 'crane launcher follows the active version after rollback'
     $rolledBackStatus = Invoke-Native $agentCmd @('status', $taskId)
     Assert-Step ($rolledBackStatus.Output -match 'Status: succeeded') 'Task history survived rollback'
 
