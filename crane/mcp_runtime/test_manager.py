@@ -5,7 +5,8 @@ import unittest
 from unittest import mock
 from typing import Dict, List, Optional, Tuple
 
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.shared.exceptions import McpError as SDKMcpError
+from mcp.types import CallToolResult, ErrorData, TextContent, Tool
 
 from crane.mcp_runtime import (
     MCPError,
@@ -95,6 +96,32 @@ def _install_session(
         "additionalProperties": True,
     })
     managed.tools["run_python"] = MCPToolRecord(
+        server_id=server_id, tool=tool, policy_class=policy_class,
+    )
+
+
+def _install_http_session(
+    manager: MCPManager,
+    server_id: str,
+    session: object,
+    policy_class: str = POLICY_ALLOWED,
+) -> None:
+    config = MCPServerConfig.from_dict({
+        "server_id": server_id,
+        "name": server_id,
+        "transport": "streamable_http",
+        "url": "http://127.0.0.1:8788/mcp",
+    })
+    manager.add_config(config)
+    managed = manager._servers[server_id]
+    managed.connected = True
+    managed.session = session
+    tool = Tool(name="get_record", description="Read a record.", inputSchema={
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    })
+    managed.tools["get_record"] = MCPToolRecord(
         server_id=server_id, tool=tool, policy_class=policy_class,
     )
 
@@ -247,6 +274,66 @@ class ManagerFailureIsolationTest(unittest.TestCase):
         self.assertEqual(timeout_session.calls, 1)
         self.assertEqual(malformed_session.calls, 1)
         self.assertEqual(healthy_session.calls, 1)
+
+
+class HTTPSessionRecoveryTest(unittest.TestCase):
+    @staticmethod
+    def _session_expired_error() -> SDKMcpError:
+        return SDKMcpError(ErrorData(code=32600, message="Session terminated"))
+
+    def test_read_only_http_call_reconnects_once_without_duplicate_invocation(self) -> None:
+        manager = MCPManager(task_id="task-http-session")
+        expired = _RaisingSession(self._session_expired_error())
+        healthy = _PayloadSession({"status": "succeeded", "value": "abc"})
+        _install_http_session(manager, "http-read", expired)
+        managed = manager._servers["http-read"]
+        reconnects: List[int] = []
+
+        async def reconnect(managed: object) -> None:
+            reconnects.append(1)
+            managed.session = healthy
+            managed.connected = True
+
+        async def discover(server: object) -> Dict[str, MCPToolRecord]:
+            return dict(server.tools)  # type: ignore[attr-defined]
+
+        manager._start_connection_locked = reconnect  # type: ignore[method-assign]
+        manager._discover_locked = discover  # type: ignore[method-assign]
+
+        record = asyncio.run(manager.invoke(
+            "http-read", "get_record", {}, invocation_id="http-recover",
+        ))
+
+        self.assertEqual(record.status, "succeeded")
+        self.assertEqual(record.invocation_id, "http-recover")
+        self.assertEqual(expired.calls, 1)
+        self.assertEqual(healthy.calls, 1)
+        self.assertEqual(len(reconnects), 1)
+        self.assertEqual(len(manager.invocations()), 1)
+
+    def test_approved_http_call_is_not_replayed_after_session_expiry(self) -> None:
+        scope = action_fingerprint("task-http-approval", "http-approval", "get_record", {})
+        manager = MCPManager(
+            task_id="task-http-approval", granted_fingerprints=[scope],
+        )
+        expired = _RaisingSession(self._session_expired_error())
+        _install_http_session(manager, "http-approval", expired, POLICY_APPROVAL_REQUIRED)
+
+        async def forbidden_reconnect(managed: object) -> None:
+            raise AssertionError("approved action must not be silently replayed")
+
+        manager._start_connection_locked = forbidden_reconnect  # type: ignore[method-assign]
+
+        first = asyncio.run(manager.invoke("http-approval", "get_record", {}))
+        self.assertEqual(first.status, "failed")
+        self.assertIn("mcp_session_expired", first.error or "")
+        self.assertNotIn(scope, manager.granted_fingerprints)
+        self.assertEqual(expired.calls, 1)
+
+        second = asyncio.run(manager.invoke("http-approval", "get_record", {}))
+        self.assertEqual(second.status, "blocked")
+        self.assertEqual(expired.calls, 1)
+        self.assertEqual(len(manager.invocations()), 2)
 
 
 class HTTPAuthConfigurationTest(unittest.TestCase):

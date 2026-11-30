@@ -827,6 +827,18 @@ class MCPManager:
                 await self._disconnect_locked(managed)
 
     @staticmethod
+    def _is_http_session_expired(exc: BaseException, transport: str) -> bool:
+        """Recognize an expired Streamable HTTP session without trusting details."""
+        if transport != TRANSPORT_STREAMABLE_HTTP:
+            return False
+        if isinstance(exc, SDKMcpError) and "session terminated" in str(exc).lower():
+            return True
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) == 404 and "session" in str(exc).lower():
+            return True
+        return False
+
+    @staticmethod
     def _normalize_error(exc: Exception, default_code: str) -> MCPError:
         if isinstance(exc, MCPError):
             return exc
@@ -842,6 +854,52 @@ class MCPManager:
         if isinstance(code, str) and code:
             return MCPError(code, redact(str(exc)))
         return MCPError(default_code, redact(f"MCP operation failed: {type(exc).__name__}"))
+
+    async def _call_tool_locked(
+        self,
+        managed: _ManagedServer,
+        tool_name: str,
+        args: Dict[str, Any],
+    ) -> Any:
+        """Call one tool, with one bounded HTTP session recovery attempt.
+
+        Automatic retry is limited to read-only tools. An approved action is
+        single-use; replaying it after a transport failure could repeat a
+        consequential side effect without a fresh grant.
+        """
+        tool = managed.tools[tool_name]
+        may_reconnect = (
+            managed.config.transport == TRANSPORT_STREAMABLE_HTTP
+            and tool.policy_class == POLICY_ALLOWED
+        )
+        for attempt in range(2 if may_reconnect else 1):
+            assert managed.session is not None
+            try:
+                return await asyncio.wait_for(
+                    managed.session.call_tool(
+                        tool_name,
+                        args,
+                        read_timeout_seconds=timedelta(
+                            seconds=managed.config.invocation_timeout_seconds
+                        ),
+                    ),
+                    timeout=managed.config.invocation_timeout_seconds,
+                )
+            except Exception as exc:
+                if (
+                    not may_reconnect
+                    or attempt != 0
+                    or not self._is_http_session_expired(exc, managed.config.transport)
+                ):
+                    raise
+                await self._start_connection_locked(managed)
+                managed.tools = await self._discover_locked(managed)
+                if tool_name not in managed.tools:
+                    raise MCPError(
+                        "mcp_tool_not_found",
+                        "MCP tool was not found after session recovery",
+                    ) from exc
+        raise MCPError("mcp_session_expired", "MCP HTTP session expired")
 
     async def invoke(
         self,
@@ -897,16 +955,7 @@ class MCPManager:
                     self.granted_fingerprints.discard(fingerprint)
 
                 assert managed.session is not None
-                result = await asyncio.wait_for(
-                    managed.session.call_tool(
-                        tool_name,
-                        args,
-                        read_timeout_seconds=timedelta(
-                            seconds=managed.config.invocation_timeout_seconds
-                        ),
-                    ),
-                    timeout=managed.config.invocation_timeout_seconds,
-                )
+                result = await self._call_tool_locked(managed, tool_name, args)
                 text, structured, transport_error = _parse_call_result(result)
                 embedded_error = _tool_result_error(text, structured)
                 is_error = transport_error or bool(embedded_error)
@@ -917,6 +966,11 @@ class MCPManager:
                     record.error = redact(embedded_error or record.result_text) or "MCP tool reported an error"
             except Exception as exc:  # noqa: BLE001 - never leak transport internals
                 normalized = self._normalize_error(exc, "mcp_invocation_failed")
+                if self._is_http_session_expired(exc, managed.config.transport):
+                    normalized = MCPError(
+                        "mcp_session_expired",
+                        "MCP HTTP session expired",
+                    )
                 record.status = "failed"
                 record.error = f"{normalized.code}: {normalized.message}"
                 managed.last_error = record.error
