@@ -71,6 +71,22 @@ func TestConfigurePrefersPrivatePythonOnPath(t *testing.T) {
 	}
 }
 
+func TestConfigureForcesUTF8ChildStdio(t *testing.T) {
+	t.Setenv("PYTHONIOENCODING", "cp1252")
+	cmd := exec.Command("crane-child")
+	Configure(cmd)
+	found := ""
+	for _, entry := range cmd.Env {
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "PYTHONIOENCODING") {
+			found = parts[1]
+		}
+	}
+	if found != "utf-8" {
+		t.Fatalf("PYTHONIOENCODING = %q, want utf-8", found)
+	}
+}
+
 func TestDiscoverResolvesRelativeInstallRoot(t *testing.T) {
 	base := t.TempDir()
 	install := filepath.Join(base, "install")

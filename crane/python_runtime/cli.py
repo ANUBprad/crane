@@ -13,8 +13,17 @@ from crane.python_runtime.provider import collect_diagnostics
 from crane.python_runtime.runtime import Runtime, build_health_response
 
 
+def _force_utf8_stdio() -> None:
+    """Use UTF-8 for the versioned NDJSON protocol on Windows pipe stdio."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+
+
 def main() -> None:
     """CLI entry point for the CRANE Python agent runtime."""
+    _force_utf8_stdio()
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     runtime = Runtime()
 

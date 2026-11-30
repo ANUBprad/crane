@@ -144,6 +144,9 @@ func PythonCandidates() []string {
 func Configure(cmd *exec.Cmd) {
 	details := Discover()
 	environment := os.Environ()
+	// The Go/Python protocol is UTF-8 JSON. Windows ANSI decoding of piped
+	// stdio corrupts non-ASCII workspace paths before Python can validate them.
+	environment = replaceEnv(environment, "PYTHONIOENCODING", "utf-8")
 	if details.Python != "" {
 		environment = replaceEnv(environment, pythonEnv, details.Python)
 		// Trusted stdio helpers are allowlisted by command name (for example

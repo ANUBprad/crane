@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ReleaseRoot = (Join-Path (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path 'build\release'),
+    [string]$WorkspaceReleaseVersion = '0.1.3-rc2',
     [switch]$MinimalEnvironment
 )
 
@@ -38,6 +39,21 @@ function Invoke-Native([string]$file, [string[]]$arguments) {
     }
     return [pscustomobject]@{ Output = ($output -join [Environment]::NewLine); Code = $code }
 }
+
+function Wait-ForSupervisorStatus([string]$crane, [int]$attempts = 60) {
+    for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
+        try {
+            $result = Invoke-Native $crane @('status')
+            if ($result.Output -match 'Supervisor: yes') { return $result.Output }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return ''
+}
+
+$originalConsoleOutputEncoding = [Console]::OutputEncoding
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 
 try {
     $originalProcessPath = $env:Path
@@ -121,8 +137,8 @@ try {
     $doctorLive = Invoke-Native $agentCmd @('doctor')
     Assert-Step ($doctorLive.Output -match 'MCP supervisor reachable: yes') 'Doctor reports live MCP controller after task execution'
 
-    $supervisorStatus = Invoke-Native $craneCmd @('status')
-    Assert-Step ($supervisorStatus.Output -match 'Supervisor: yes') 'crane status reports a live supervisor'
+    $supervisorStatus = Wait-ForSupervisorStatus $craneCmd
+    Assert-Step ($supervisorStatus -match 'Supervisor: yes') 'crane status reports a live supervisor'
     $tasksList = Invoke-Native $craneCmd @('tasks', 'list')
     Assert-Step ($tasksList.Output -match [regex]::Escape($taskId)) 'crane tasks list shows the persisted task'
     $tasksShow = Invoke-Native $craneCmd @('tasks', 'show', $taskId)
@@ -138,8 +154,8 @@ try {
     Assert-Step ($LASTEXITCODE -ne 0 -and $stoppedOutput -match 'not running') 'crane status reports a stopped supervisor'
     $restart = Invoke-Native $craneCmd @('start')
     Assert-Step ($restart.Output -match 'supervisor started') 'crane start restarted the supervisor'
-    $restartedStatus = Invoke-Native $craneCmd @('status')
-    Assert-Step ($restartedStatus.Output -match 'Supervisor: yes') 'crane status confirms the restarted supervisor'
+    $restartedStatus = Wait-ForSupervisorStatus $craneCmd
+    Assert-Step ($restartedStatus -match 'Supervisor: yes') 'crane status confirms the restarted supervisor'
 
     $sentinel = Join-Path $dataRoot 'data\acceptance-sentinel.txt'
     Set-Content -LiteralPath $sentinel -Value 'preserve-me'
@@ -219,8 +235,12 @@ try {
 
     $release012 = Join-Path $ReleaseRoot '0.1.2'
     Assert-Step (Test-Path -LiteralPath (Join-Path $release012 'release-manifest.json')) 'Release 0.1.2 manifest exists'
+    $releaseWorkspace = Join-Path $ReleaseRoot $WorkspaceReleaseVersion
+    Assert-Step (Test-Path -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json')) "Workspace release $WorkspaceReleaseVersion manifest exists"
+    $workspaceManifest = Get-Content -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json') -Raw | ConvertFrom-Json
+    Assert-Step ($workspaceManifest.version -eq $WorkspaceReleaseVersion) 'Workspace release manifest version matches the requested version'
 
-    foreach ($versionRoot in @($release010, $release011, $release012)) {
+    foreach ($versionRoot in @($release010, $release011, $release012, $releaseWorkspace)) {
         $sbomPath = Join-Path $versionRoot 'sbom.cdx.json'
         Assert-Step (Test-Path -LiteralPath $sbomPath) "Release $([IO.Path]::GetFileName($versionRoot)) includes a CycloneDX SBOM"
         $sbom = Get-Content -LiteralPath $sbomPath -Raw | ConvertFrom-Json
@@ -322,6 +342,96 @@ try {
         $env:CRANE_SKIP_PATH_UPDATE = '1'
     }
 
+    # Workspace acceptance uses a separate installed release in a fresh isolated
+    # LOCALAPPDATA so it cannot disturb the update/rollback assertions above.
+    $workspaceSavedLocal = $env:LOCALAPPDATA
+    $workspaceLocal = Join-Path $testRoot 'workspace-local'
+    New-Item -ItemType Directory -Path $workspaceLocal -Force | Out-Null
+    $env:LOCALAPPDATA = $workspaceLocal
+    $env:CRANE_SKIP_PATH_UPDATE = '1'
+    try {
+        $workspaceInstallRoot = Join-Path $workspaceLocal 'Programs\CRANE'
+        & (Join-Path $releaseWorkspace 'install.ps1') -Action Install -ReleaseSource $releaseWorkspace -InstallRoot $workspaceInstallRoot
+        $workspaceCrane = Join-Path $workspaceInstallRoot 'bin\crane.cmd'
+        $workspaceInit = Invoke-Native $workspaceCrane @('init')
+        Assert-Step ($workspaceInit.Output -match 'CRANE first-run setup') 'Workspace release completed first-run setup'
+
+        $unicodeName = "Project $([char]0x00DC)nicode"
+        $workspaceProject = Join-Path $testRoot $unicodeName
+        New-Item -ItemType Directory -Path $workspaceProject -Force | Out-Null
+        $workspaceExpected = (Resolve-Path -LiteralPath $workspaceProject).Path
+        $explicitProject = Join-Path $testRoot 'Explicit Workspace'
+        New-Item -ItemType Directory -Path $explicitProject -Force | Out-Null
+        $explicitExpected = (Resolve-Path -LiteralPath $explicitProject).Path
+
+        Push-Location -LiteralPath $workspaceProject
+        try {
+            $workspaceJson = Invoke-Native $workspaceCrane @('workspace', '--output', 'json')
+            $workspaceReport = $workspaceJson.Output | ConvertFrom-Json
+            Assert-Step ($workspaceReport.workspace -ieq $workspaceExpected) 'crane workspace defaults to the current directory with spaces and Unicode'
+            Assert-Step ($workspaceReport.source -eq 'current directory') 'crane workspace reports the current directory as its source'
+
+            $doctorJson = Invoke-Native $workspaceCrane @('doctor', '--output', 'json')
+            $doctorReport = $doctorJson.Output | ConvertFrom-Json
+            Assert-Step ($doctorReport.workspace.valid -eq $true) 'crane doctor --output json reports a valid workspace'
+            Assert-Step ($doctorReport.workspace.resolved -ieq $workspaceExpected) 'crane doctor reports the canonical current-directory workspace'
+
+            $runJson = Invoke-Native $workspaceCrane @('run', 'Report the project name only', '--output', 'json')
+            $runTask = $null
+            foreach ($line in ($runJson.Output -split "`r?`n")) {
+                if ($line -match '"type":"task"') { $runTask = $line | ConvertFrom-Json; break }
+            }
+            Assert-Step ($null -ne $runTask -and $runTask.workspace -ieq $workspaceExpected) 'crane run binds the task to the current directory'
+            $workspaceTaskId = $runTask.task_id
+            $workspaceStatus = $null
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+                try {
+                    $statusJson = Invoke-Native $workspaceCrane @('status', $workspaceTaskId, '--output', 'json')
+                    $workspaceStatus = $statusJson.Output | ConvertFrom-Json
+                    if ($workspaceStatus.status -in @('succeeded', 'failed', 'cancelled')) { break }
+                }
+                catch { }
+                Start-Sleep -Milliseconds 500
+            }
+            Assert-Step ($null -ne $workspaceStatus -and $workspaceStatus.status -eq 'succeeded') 'The workspace-bound task completed from a separate CLI process'
+            Assert-Step ($workspaceStatus.workspace -ieq $workspaceExpected) 'crane status reads the durable workspace from SQLite'
+
+            $workspaceStop = Invoke-Native $workspaceCrane @('stop')
+            Assert-Step ($workspaceStop.Output -match 'supervisor stopped') 'Workspace supervisor stopped cleanly'
+            $workspaceStart = Invoke-Native $workspaceCrane @('start')
+            Assert-Step ($workspaceStart.Output -match 'supervisor started') 'Workspace supervisor restarted'
+            $restartedJson = Invoke-Native $workspaceCrane @('status', $workspaceTaskId, '--output', 'json')
+            $restartedStatus = $restartedJson.Output | ConvertFrom-Json
+            Assert-Step ($restartedStatus.workspace -ieq $workspaceExpected) 'Task workspace survives supervisor restart'
+        }
+        finally {
+            Pop-Location
+        }
+
+        $explicitJson = Invoke-Native $workspaceCrane @('workspace', $explicitProject, '--output', 'json')
+        $explicitReport = $explicitJson.Output | ConvertFrom-Json
+        Assert-Step ($explicitReport.workspace -ieq $explicitExpected) 'crane workspace validates an explicit path from an unrelated directory'
+        Assert-Step ($explicitReport.source -eq 'argument') 'crane workspace reports the argument as its source'
+
+        $createdExplicit = Invoke-Native $workspaceCrane @('task', 'create', '--id', 'isolated-workspace-b', '--input', 'inspect explicit project', '--workspace', $explicitProject)
+        Assert-Step ($createdExplicit.Output -match [regex]::Escape("workspace: $explicitExpected")) 'task create stores an explicit workspace from an unrelated directory'
+        $isolationJson = Invoke-Native $workspaceCrane @('status', 'isolated-workspace-b', '--output', 'json')
+        $isolationStatus = $isolationJson.Output | ConvertFrom-Json
+        Assert-Step ($isolationStatus.workspace -ieq $explicitExpected) 'Separate tasks retain separate durable workspaces'
+        Assert-Step ($isolationStatus.workspace -ine $workspaceExpected) 'Workspace isolation prevented cross-project task binding'
+
+        $invalidRejected = $false
+        try {
+            Invoke-Native $workspaceCrane @('task', 'create', '--id', 'invalid-workspace-root', '--input', 'unsafe', '--workspace', [IO.Path]::GetPathRoot($explicitExpected)) | Out-Null
+        }
+        catch { $invalidRejected = $true }
+        Assert-Step $invalidRejected 'Filesystem-root workspace was rejected'
+    }
+    finally {
+        $env:LOCALAPPDATA = $workspaceSavedLocal
+        $env:CRANE_SKIP_PATH_UPDATE = '1'
+    }
+
     if ($MinimalEnvironment) {
         foreach ($tool in @('go', 'python', 'node', 'npm')) {
             $found = Get-Command $tool -ErrorAction SilentlyContinue
@@ -343,6 +453,7 @@ finally {
     if ($null -ne $originalProcessPath) {
         $env:Path = $originalProcessPath
     }
+    [Console]::OutputEncoding = $originalConsoleOutputEncoding
 }
 
 $global:LASTEXITCODE = $script:acceptanceExitCode
