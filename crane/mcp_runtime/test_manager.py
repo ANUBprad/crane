@@ -1,7 +1,10 @@
 import asyncio
 import json
 import os
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 from typing import Dict, List, Optional, Tuple
 
@@ -335,6 +338,40 @@ class HTTPSessionRecoveryTest(unittest.TestCase):
         self.assertEqual(second.status, "blocked")
         self.assertEqual(expired.calls, 1)
         self.assertEqual(len(manager.invocations()), 2)
+
+
+class StdioLifecycleTest(unittest.TestCase):
+    def test_unresponsive_stdio_connect_is_bounded_and_cleaned_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            script = Path(temp_dir) / "sleep_server.py"
+            script.write_text("import time\ntime.sleep(8)\n", encoding="utf-8")
+            manager = MCPManager(task_id="stdio-timeout")
+            config = MCPServerConfig.from_dict({
+                "server_id": "slow-stdio",
+                "name": "Slow stdio",
+                "transport": "stdio",
+                "command": "python",
+                "args": [str(script)],
+                "connect_timeout_seconds": 0.3,
+                "invocation_timeout_seconds": 1,
+            })
+
+            async def run() -> Tuple[float, List[asyncio.Task[None]]]:
+                started = time.monotonic()
+                with self.assertRaises(MCPError):
+                    await manager.connect(config)
+                elapsed = time.monotonic() - started
+                await manager.close_all()
+                leftovers = [
+                    task for task in asyncio.all_tasks()
+                    if task is not asyncio.current_task()
+                    and task.get_name().startswith("crane-mcp-")
+                ]
+                return elapsed, leftovers
+
+            elapsed, leftovers = asyncio.run(run())
+            self.assertLess(elapsed, 6.0)
+            self.assertTrue(all(task.done() for task in leftovers))
 
 
 class HTTPAuthConfigurationTest(unittest.TestCase):

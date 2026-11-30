@@ -477,6 +477,7 @@ class _ManagedServer:
         self.stop_event: Optional[asyncio.Event] = None
         self.ready_event: Optional[asyncio.Event] = None
         self.startup_error: Optional[BaseException] = None
+        self.cleaning_up: bool = False
 
     def clear(self) -> None:
         self.session = None
@@ -486,6 +487,7 @@ class _ManagedServer:
         self.stop_event = None
         self.ready_event = None
         self.startup_error = None
+        self.cleaning_up = False
 
 
 def classify_tool(tool: MCPTool) -> str:
@@ -766,11 +768,19 @@ class MCPManager:
                 except asyncio.CancelledError:
                     pass
         finally:
+            managed.cleaning_up = True
             managed.connected = False
             managed.session = None
             managed.stack = None
             with contextlib.suppress(BaseException):
                 await stack.aclose()
+
+    @staticmethod
+    def _consume_task_result(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        with contextlib.suppress(BaseException):
+            task.result()
 
     async def _stop_worker_locked(self, managed: _ManagedServer) -> None:
         task = managed.worker_task
@@ -779,19 +789,27 @@ class MCPManager:
             stop_event.set()
         if task is None or task is asyncio.current_task():
             return
-        if not task.done():
-            try:
-                await asyncio.wait_for(
-                    task,
-                    timeout=managed.config.connect_timeout_seconds,
-                )
-            except (Exception, asyncio.CancelledError):
+        if task.done():
+            self._consume_task_result(task)
+            return
+        # asyncio.wait_for cancels the task on timeout. Cancelling an anyio
+        # transport while its SDK shutdown is in progress leaves the process
+        # waiting behind a shielded close, so wait without cancelling first.
+        grace = min(2.0, max(0.5, managed.config.connect_timeout_seconds))
+        done, _ = await asyncio.wait({task}, timeout=managed.config.connect_timeout_seconds)
+        if task not in done:
+            if managed.cleaning_up:
+                # The SDK owns process termination; give it a bounded grace
+                # period to finish without injecting another cancellation.
+                await asyncio.wait({task}, timeout=grace)
+            else:
                 task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+                await asyncio.wait({task}, timeout=grace)
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(self._consume_task_result)
         else:
-            with contextlib.suppress(BaseException):
-                task.result()
+            self._consume_task_result(task)
 
     async def _disconnect_locked(self, managed: _ManagedServer) -> None:
         managed.connected = False
