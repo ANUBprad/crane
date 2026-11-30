@@ -105,6 +105,19 @@ func TestControllerStdioServerPolicyAndInvocation(t *testing.T) {
 		t.Fatalf("unexpected tool policies: %#v", policies)
 	}
 
+	approvalsBefore, err := controller.ListApprovals()
+	if err != nil {
+		t.Fatalf("ListApprovals() error = %v", err)
+	}
+	unknown, err := controller.Invoke(server.ID, "not_a_discovered_tool", map[string]any{})
+	if err == nil || !strings.Contains(err.Error(), "mcp_tool_not_found") {
+		t.Fatalf("unknown tool Invoke() = %#v, %v; want mcp_tool_not_found", unknown, err)
+	}
+	approvalsAfter, err := controller.ListApprovals()
+	if err != nil || len(approvalsAfter) != len(approvalsBefore) {
+		t.Fatalf("unknown tool created approval requests: before=%d after=%d error=%v", len(approvalsBefore), len(approvalsAfter), err)
+	}
+
 	readOnly, err := controller.Invoke(server.ID, "get_test_echo", map[string]any{"value": "hello"})
 	if err != nil {
 		t.Fatalf("read-only Invoke() error = %v", err)

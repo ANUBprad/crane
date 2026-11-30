@@ -563,6 +563,32 @@ class ApprovalStateConsistencyTests(unittest.TestCase):
         self.assertNotEqual(checkpoint.get("execution_status"), "fully_completed")
         self.assertIn("lack successful invocation evidence", checkpoint.get("failure_reason") or "")
 
+    def test_verify_replaces_stale_blocked_answer_with_grounded_evidence(self) -> None:
+        state, step = self._state_with_step("stale-blocked-answer")
+        step.status = "completed"
+        step.required_tools = ["tool_probe"]
+        state.plan = [step]
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "ledger", "tool_name": "tool_probe",
+             "arguments": {"marker": "MARKER-1"}, "status": "blocked",
+             "error": "This tool requires explicit approval for this exact action"},
+            {"step_id": step.step_id, "server_id": "ledger", "tool_name": "tool_probe",
+             "arguments": {"marker": "MARKER-1"}, "status": "succeeded",
+             "result": {"structured": {"result": "{\"status\":\"recorded\",\"recorded_marker\":\"MARKER-1\"}"}, "text": "{\"status\":\"recorded\",\"recorded_marker\":\"MARKER-1\"}"}},
+        ]
+        state.persistent_state["last_model_output"] = {
+            "execution_mode": "langchain_ollama_mcp", "provider": "ollama", "model": "test",
+            "model_output": "The action was blocked; no approval was provided.",
+        }
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"):
+            checkpoint = asyncio.run(workflow_engine.node_verify(workflow_engine.state_to_checkpoint(state)))
+        model_output = str((checkpoint.get("result") or {}).get("model_output") or "")
+        self.assertEqual(checkpoint.get("execution_status"), "fully_completed")
+        self.assertNotIn("no approval was provided", model_output)
+        self.assertIn("Verified values:", model_output)
+        self.assertIn("recorded_marker=MARKER-1", model_output)
+
 
 def protocol_json(value: Any) -> str:
     import json

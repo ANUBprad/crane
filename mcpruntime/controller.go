@@ -651,12 +651,15 @@ func (c *Controller) Invoke(serverID, toolName string, arguments map[string]any)
 	if err != nil {
 		return InvokeResult{}, err
 	}
-	policy := "approval_required"
+	policy := ""
 	for _, tool := range tools {
 		if tool.ToolName == toolName {
 			policy = tool.PolicyClass
 			break
 		}
+	}
+	if policy == "" {
+		return InvokeResult{}, &CommandError{Code: "mcp_tool_not_found", Message: ErrToolNotFound.Error()}
 	}
 	if policy == "blocked" {
 		return InvokeResult{}, &CommandError{Code: "mcp_tool_blocked", Message: "This tool is blocked by policy"}

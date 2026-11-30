@@ -1294,6 +1294,22 @@ def _mark_terminal(state: WorkflowState, execution_status: ExecutionStatus, summ
             state.failure_reason = failure_reason or summary
 
 
+def _model_output_contradicts_evidence(text: Any) -> bool:
+    lowered = str(text or "").lower()
+    return any(
+        phrase in lowered
+        for phrase in (
+            "requires explicit approval",
+            "no approval was provided",
+            "without explicit approval",
+            "was blocked",
+            "cannot be achieved",
+            "will not proceed",
+            "not proceed with the submission",
+        )
+    )
+
+
 def _final_response(state: WorkflowState) -> Dict[str, Any]:
     tools_used = []
     seen = set()
@@ -1325,6 +1341,20 @@ def _final_response(state: WorkflowState) -> Dict[str, Any]:
     ]
     if tools_used:
         lines.append("Tools used: " + ", ".join(f"{t['server_id']}.{t['tool_name']}" if t.get('server_id') else t['tool_name'] for t in tools_used))
+    verified_values: List[str] = []
+    sensitive_key = re.compile(r"(?i)(token|secret|password|credential|api[_-]?key|authorization)")
+    for output in state.tool_outputs[-10:]:
+        if str(output.get("status") or "").lower() != "succeeded":
+            continue
+        text = _record_result_text(output.get("result"))
+        for label, value in re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"([^"\\]{1,160})"', text):
+            if sensitive_key.search(label):
+                continue
+            entry = f"{label}={value[:120]}"
+            if entry not in verified_values:
+                verified_values.append(entry)
+    if verified_values:
+        lines.append("Verified values: " + ", ".join(verified_values[:8]))
     if state.failure_reason:
         lines.append(f"Issue: {state.failure_reason}")
     if remaining:
@@ -3476,13 +3506,22 @@ async def node_verify(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     final = _final_response(state)
     state.final_result = final
+    grounded_output = str(final.get("model_output") or "").strip()
     # Preserve compatibility for existing tests/consumers: top-level result includes model_output and tool_calls
-    model_output = final.get("model_output")
+    model_output = grounded_output
     # Prefer last model output text when available
     last_model = state.persistent_state.get("last_model_output")
     if isinstance(last_model, dict) and str(last_model.get("model_output") or "").strip():
         model_output = str(last_model.get("model_output")).strip()
         final["model_output"] = model_output
+    if (
+        state.execution_status == ExecutionStatus.FULLY_COMPLETED.value
+        and state.tool_outputs
+        and any(str(item.get("status") or "").lower() == "succeeded" for item in state.tool_outputs)
+        and _model_output_contradicts_evidence(model_output)
+    ):
+        model_output = grounded_output
+        final["model_output"] = grounded_output
     state.result = {
         "execution_mode": (last_model or {}).get("execution_mode") if isinstance(last_model, dict) else (state.persistent_state.get("execution") or {}).get("name"),
         "provider": (last_model or {}).get("provider") if isinstance(last_model, dict) else selected_provider(),
