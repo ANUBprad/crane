@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,28 @@ import (
 	"crane/internal/localclient"
 	"crane/persistence"
 )
+
+func findRealPython(t *testing.T) string {
+	t.Helper()
+	candidates := [][]string{
+		{"py", "-3.12", "-c", "import sys; print(sys.executable)"},
+		{"python", "-c", "import sys; print(sys.executable)"},
+	}
+	for _, candidate := range candidates {
+		if _, err := exec.LookPath(candidate[0]); err != nil {
+			continue
+		}
+		output, err := exec.Command(candidate[0], candidate[1:]...).Output()
+		if err != nil {
+			continue
+		}
+		path := strings.TrimSpace(string(output))
+		if path != "" {
+			return path
+		}
+	}
+	return ""
+}
 
 func TestRunAPITokenLifecycleAndTaskCreate(t *testing.T) {
 	if runtime.GOOS != "windows" {
@@ -197,6 +220,89 @@ func TestDoctorReportsOllamaConfigurationWithoutTaskData(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "private input") {
 		t.Fatalf("doctor output exposed task data: %q", out.String())
+	}
+}
+
+func TestRunInitCreatesConfigurationAndReportsSetup(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("first-run setup is validated on Windows")
+	}
+	pythonExe := findRealPython(t)
+	if pythonExe == "" {
+		t.Skip("a runnable Python interpreter is not available")
+	}
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", root)
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CRANE_PYTHON", pythonExe)
+	t.Setenv("CRANE_PYTHON_HOME", repoRoot)
+	t.Setenv("CRANE_MODEL_PROVIDER", "ollama")
+	t.Setenv("CRANE_MODEL", "doctor-model:latest")
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+	t.Setenv("CRANE_OLLAMA_CONNECT_TIMEOUT_SECONDS", "0.1")
+
+	var out, errOut bytes.Buffer
+	if err := run([]string{"init"}, &out, &errOut); err != nil {
+		t.Fatalf("init error = %v; stdout = %q; stderr = %q", err, out.String(), errOut.String())
+	}
+	for _, expected := range []string{
+		"CRANE first-run setup",
+		"Configuration: ",
+		"Template: ",
+		"SQLite path: ",
+		"Python runtime: yes",
+	} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("init output missing %q: %q", expected, out.String())
+		}
+	}
+	configPath := filepath.Join(root, "CRANE", "config", "config.json")
+	contents, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("read generated config: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(contents)), "token") {
+		t.Fatalf("config exposed a secret-like key: %q", contents)
+	}
+}
+
+func TestOperationalCommandValidation(t *testing.T) {
+	var out, errOut bytes.Buffer
+	for _, args := range [][]string{
+		{"init", "--output", "xml"},
+		{"start", "--timeout", "0"},
+		{"stop", "--timeout", "0"},
+		{"models", "--output", "xml"},
+		{"mcp"},
+		{"mcp", "add", "--id", "x", "--transport", "stdio"},
+		{"mcp", "add", "--id", "x", "--transport", "streamable_http"},
+		{"mcp", "remove"},
+		{"tasks"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if err := run(args, &out, &errOut); err == nil {
+			t.Fatalf("%v unexpectedly succeeded", args)
+		}
+	}
+}
+
+func TestStringListFlagCollectsRepeatableValues(t *testing.T) {
+	var values stringListFlag
+	if err := values.Set("first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := values.Set("second"); err != nil {
+		t.Fatal(err)
+	}
+	if len(values) != 2 || values[0] != "first" || values[1] != "second" {
+		t.Fatalf("values = %#v", values)
+	}
+	if err := values.Set(" "); err == nil {
+		t.Fatal("empty value was accepted")
 	}
 }
 

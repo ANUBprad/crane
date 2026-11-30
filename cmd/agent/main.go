@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -61,6 +62,18 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runServe(args[1:], stdout, stderr)
 	case "api-token":
 		return runAPIToken(args[1:], stdout, stderr)
+	case "init":
+		return runInit(args[1:], stdout, stderr)
+	case "start":
+		return runStart(args[1:], stdout, stderr)
+	case "stop":
+		return runStop(args[1:], stdout, stderr)
+	case "models":
+		return runModels(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], stdout, stderr)
+	case "tasks":
+		return runTasks(args[1:], stdout, stderr)
 	case "task":
 		return runTask(args[1:], stdout, stderr)
 	case "run":
@@ -72,6 +85,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "auth":
 		return runAuth(args[1:], stdout, stderr)
 	case "status":
+		if len(args) == 1 {
+			return runSupervisorStatus(nil, stdout, stderr)
+		}
 		return runTaskStatus(args[1:], stdout, stderr)
 	case "result":
 		return runTaskResult(args[1:], stdout, stderr)
@@ -92,17 +108,22 @@ func printUsage(stdout io.Writer) {
 	fmt.Fprintln(stdout, "CRANE — offline-first MCP execution runtime")
 	fmt.Fprintln(stdout, "")
 	fmt.Fprintln(stdout, "Usage:")
-	fmt.Fprintln(stdout, "  agent                      Start the supervisor and local API")
-	fmt.Fprintln(stdout, "  agent run \"task\"            Submit a task and follow live progress")
-	fmt.Fprintln(stdout, "  agent create \"objective\" --workspace <dir>  Generate a project in an authorized workspace")
-	fmt.Fprintln(stdout, "  agent chat [flags]         Start or resume a persistent conversation")
-	fmt.Fprintln(stdout, "  agent status <task-id>     Report persisted task status")
-	fmt.Fprintln(stdout, "  agent result <task-id>     Print a completed task result")
-	fmt.Fprintln(stdout, "  agent cancel <task-id>     Request task cancellation")
-	fmt.Fprintln(stdout, "  agent auth <login|status|logout>  Manage GitHub authentication")
-	fmt.Fprintln(stdout, "  agent doctor               Report runtime and installation health")
-	fmt.Fprintln(stdout, "  agent update [flags]       Verify and install a newer release")
-	fmt.Fprintln(stdout, "  agent uninstall [flags]    Remove CRANE binaries and PATH entry")
+	fmt.Fprintln(stdout, "  crane version              Print version and build metadata")
+	fmt.Fprintln(stdout, "  crane doctor               Report runtime and installation health")
+	fmt.Fprintln(stdout, "  crane init                 Create or migrate user configuration")
+	fmt.Fprintln(stdout, "  crane start|stop|status    Manage and inspect the supervisor")
+	fmt.Fprintln(stdout, "  crane models               List locally available Ollama models")
+	fmt.Fprintln(stdout, "  crane mcp list|add|remove  Manage MCP server registrations")
+	fmt.Fprintln(stdout, "  crane tasks list|show      Inspect persisted tasks")
+	fmt.Fprintln(stdout, "  crane run \"task\"            Submit a task and follow live progress")
+	fmt.Fprintln(stdout, "  crane create \"objective\" --workspace <dir>  Generate a project in an authorized workspace")
+	fmt.Fprintln(stdout, "  crane chat [flags]         Start or resume a persistent conversation")
+	fmt.Fprintln(stdout, "  crane status <task-id>     Report persisted task status")
+	fmt.Fprintln(stdout, "  crane result <task-id>     Print a completed task result")
+	fmt.Fprintln(stdout, "  crane cancel <task-id>     Request task cancellation")
+	fmt.Fprintln(stdout, "  crane auth <login|status|logout>  Manage GitHub authentication")
+	fmt.Fprintln(stdout, "  crane update [flags]       Verify and install a newer release")
+	fmt.Fprintln(stdout, "  crane uninstall [flags]    Remove CRANE binaries and PATH entry")
 	fmt.Fprintln(stdout, "")
 	fmt.Fprintln(stdout, "Chat flags:")
 	fmt.Fprintln(stdout, "  --resume <id>              Resume an existing conversation")
@@ -114,6 +135,9 @@ func printUsage(stdout io.Writer) {
 func runServe(args []string, stdout, stderr io.Writer) error {
 	if len(args) != 0 {
 		return errors.New("serve accepts no arguments")
+	}
+	if err := runtimeenv.ApplyConfig(); err != nil {
+		return fmt.Errorf("load CRANE configuration: %w", err)
 	}
 	if err := runtimeenv.EnsureDataDirectories(); err != nil {
 		return fmt.Errorf("initialize user data directories: %w", err)
@@ -155,6 +179,7 @@ func runServe(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	api.SetMCPController(mcp)
+	api.SetShutdownController(sup)
 	if err := api.Start(localapi.DefaultPort()); err != nil {
 		return fmt.Errorf("start local API: %w", err)
 	}
@@ -226,6 +251,473 @@ func runAPIToken(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintln(stdout, token)
+	return nil
+}
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	if s == nil {
+		return ""
+	}
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return errors.New("value cannot be empty")
+	}
+	*s = append(*s, value)
+	return nil
+}
+
+func parseOutputFlag(args []string, stderr io.Writer) (outputMode, error) {
+	flags := flag.NewFlagSet("output", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	output := flags.String("output", "text", "output mode: text or json")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return outputText, nil
+		}
+		return outputText, err
+	}
+	if flags.NArg() != 0 {
+		return outputText, errors.New("command accepts no positional arguments")
+	}
+	return parseOutputMode(*output)
+}
+
+func platformDescription() string {
+	if runtime.GOOS != "windows" {
+		return runtime.GOOS + "/" + runtime.GOARCH
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "cmd", "/c", "ver").Output()
+	if err != nil {
+		return "windows/" + runtime.GOARCH + " (version unavailable)"
+	}
+	versionText := strings.TrimSpace(strings.ReplaceAll(string(output), "\r", " "))
+	if versionText == "" {
+		versionText = "version unavailable"
+	}
+	return "windows/" + runtime.GOARCH + " (" + versionText + ")"
+}
+
+func runInit(args []string, stdout, stderr io.Writer) error {
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
+	}
+	result, err := runtimeenv.InitConfig()
+	if err != nil {
+		return err
+	}
+	if err := runtimeenv.ApplyConfig(); err != nil {
+		return fmt.Errorf("load CRANE configuration: %w", err)
+	}
+	report := collectDoctorReport()
+	if mode == outputJSON {
+		emitJSONLine(stdout, map[string]any{
+			"platform": platformDescription(),
+			"config":   result,
+			"doctor":   report,
+		})
+		return nil
+	}
+	fmt.Fprintln(stdout, "CRANE first-run setup")
+	fmt.Fprintf(stdout, "Platform: %s\n", platformDescription())
+	fmt.Fprintf(stdout, "Configuration: %s\n", result.ConfigPath)
+	fmt.Fprintf(stdout, "Template: %s\n", result.TemplatePath)
+	if result.Created {
+		fmt.Fprintln(stdout, "Configuration created from a non-secret template.")
+	} else if result.Migrated {
+		fmt.Fprintf(stdout, "Configuration migrated; backup: %s\n", result.BackupPath)
+	} else {
+		fmt.Fprintln(stdout, "Existing configuration preserved.")
+	}
+	fmt.Fprintf(stdout, "Data directory: %s\n", runtimeenv.DataRoot())
+	fmt.Fprintf(stdout, "SQLite path: %s\n", report.SQLite.Path)
+	yesNo := func(value bool) string {
+		if value {
+			return "yes"
+		}
+		return "no"
+	}
+	fmt.Fprintf(stdout, "Python runtime: %s\n", yesNo(report.Runtime.Available))
+	fmt.Fprintf(stdout, "Ollama installed: %s\n", yesNo(report.Ollama.Installed))
+	fmt.Fprintf(stdout, "Ollama reachable: %s\n", yesNo(report.Ollama.Reachable))
+	fmt.Fprintf(stdout, "Configured model: %s\n", report.Ollama.ConfiguredModel)
+	fmt.Fprintf(stdout, "Local models reported: %d\n", report.Ollama.AvailableModelCount)
+	for _, issue := range report.Issues {
+		fmt.Fprintf(stdout, "Action: [%s] %s\n", issue.Code, issue.Message)
+	}
+	if !report.Runtime.Available || !report.SQLite.Available || !report.MCP.ModulesAvailable {
+		return errors.New("required CRANE runtime components are unavailable; run `crane doctor` for details")
+	}
+	return nil
+}
+
+func runStart(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("start", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	timeoutSeconds := flags.Int("timeout", 30, "seconds to wait for supervisor readiness")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 || *timeoutSeconds <= 0 {
+		return errors.New("start accepts only a positive --timeout value")
+	}
+	if err := runtimeenv.ApplyConfig(); err != nil {
+		return fmt.Errorf("load CRANE configuration: %w", err)
+	}
+	if err := runtimeenv.EnsureDataDirectories(); err != nil {
+		return err
+	}
+	if err := assertLocalAPIPortAvailable(); err != nil {
+		return err
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSeconds)*time.Second)
+	defer cancel()
+	health, err := client.Health(ctx)
+	if err == nil && health.Supervisor {
+		fmt.Fprintln(stdout, "CRANE supervisor is already running.")
+		return nil
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := startDetachedServe(executable); err != nil {
+		return fmt.Errorf("start supervisor: %w", err)
+	}
+	if err := waitForSupervisor(ctx, client); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "CRANE supervisor started.")
+	return nil
+}
+
+func assertLocalAPIPortAvailable() error {
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", localapi.DefaultPort()))
+	if err != nil {
+		return fmt.Errorf("local API port %d is unavailable; check for another CRANE supervisor or a conflicting process", localapi.DefaultPort())
+	}
+	return listener.Close()
+}
+
+func runStop(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("stop", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	timeoutSeconds := flags.Int("timeout", 15, "seconds to wait for graceful shutdown")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 || *timeoutSeconds <= 0 {
+		return errors.New("stop accepts only a positive --timeout value")
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSeconds)*time.Second)
+	defer cancel()
+	if _, err := client.Health(ctx); err != nil {
+		fmt.Fprintln(stdout, "CRANE supervisor is not running.")
+		return nil
+	}
+	if err := client.Shutdown(ctx); err != nil {
+		return fmt.Errorf("request supervisor shutdown: %w", err)
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := client.Health(ctx); err != nil {
+			fmt.Fprintln(stdout, "CRANE supervisor stopped.")
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("supervisor did not stop before the timeout; check running CRANE processes")
+		case <-ticker.C:
+		}
+	}
+}
+
+func runSupervisorStatus(args []string, stdout, stderr io.Writer) error {
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	health, err := client.Health(ctx)
+	if err != nil {
+		return errors.New("CRANE supervisor is not running; run `crane start`")
+	}
+	if mode == outputJSON {
+		emitJSONLine(stdout, health)
+		return nil
+	}
+	yesNo := func(value bool) string {
+		if value {
+			return "yes"
+		}
+		return "no"
+	}
+	fmt.Fprintln(stdout, "CRANE status")
+	fmt.Fprintf(stdout, "Supervisor: %s\n", yesNo(health.Supervisor))
+	fmt.Fprintf(stdout, "Runtime: %s (%s)\n", yesNo(health.Runtime.Available), health.Runtime.Detail)
+	fmt.Fprintf(stdout, "Persistence: %s\n", yesNo(health.Persistence))
+	fmt.Fprintf(stdout, "Ready: %s\n", yesNo(health.Ready))
+	return nil
+}
+
+func runModels(args []string, stdout, stderr io.Writer) error {
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
+	}
+	if err := runtimeenv.ApplyConfig(); err != nil {
+		return fmt.Errorf("load CRANE configuration: %w", err)
+	}
+	report := collectDoctorReport()
+	if mode == outputJSON {
+		emitJSONLine(stdout, map[string]any{
+			"provider":         report.Provider,
+			"configured_model": report.Ollama.ConfiguredModel,
+			"reachable":        report.Ollama.Reachable,
+			"models":           report.Ollama.AvailableModels,
+		})
+	} else {
+		fmt.Fprintf(stdout, "Provider: %s\n", report.Provider)
+		fmt.Fprintf(stdout, "Ollama endpoint: %s\n", report.Ollama.BaseURL)
+		fmt.Fprintf(stdout, "Configured model: %s\n", report.Ollama.ConfiguredModel)
+		fmt.Fprintf(stdout, "Ollama reachable: %t\n", report.Ollama.Reachable)
+		fmt.Fprintln(stdout, "Local models:")
+		if len(report.Ollama.AvailableModels) == 0 {
+			fmt.Fprintln(stdout, "  (none)")
+		} else {
+			for _, model := range report.Ollama.AvailableModels {
+				fmt.Fprintf(stdout, "  %s\n", model)
+			}
+		}
+	}
+	if !report.Ollama.Reachable {
+		return errors.New("Ollama is not reachable; install and start Ollama, then run `crane doctor`")
+	}
+	return nil
+}
+
+func runTasks(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("tasks requires a subcommand: list, show")
+	}
+	switch args[0] {
+	case "list":
+		return runTasksList(args[1:], stdout, stderr)
+	case "show":
+		return runTaskStatus(args[1:], stdout, stderr)
+	default:
+		return fmt.Errorf("unknown tasks subcommand %q", args[0])
+	}
+}
+
+func runTasksList(args []string, stdout, stderr io.Writer) error {
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tasks, err := client.ListTasks(ctx)
+	if err != nil {
+		return fmt.Errorf("list tasks: %w (run `crane start` first)", err)
+	}
+	if mode == outputJSON {
+		emitJSONLine(stdout, map[string]any{"tasks": tasks, "count": len(tasks)})
+		return nil
+	}
+	if len(tasks) == 0 {
+		fmt.Fprintln(stdout, "No tasks.")
+		return nil
+	}
+	for _, task := range tasks {
+		fmt.Fprintf(stdout, "%s\t%s\n", task.ID, task.Status)
+	}
+	return nil
+}
+
+func runMCP(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("mcp requires a subcommand: list, add, remove")
+	}
+	switch args[0] {
+	case "list":
+		return runMCPList(args[1:], stdout, stderr)
+	case "add":
+		return runMCPAdd(args[1:], stdout, stderr)
+	case "remove":
+		return runMCPRemove(args[1:], stdout, stderr)
+	default:
+		return fmt.Errorf("unknown mcp subcommand %q", args[0])
+	}
+}
+
+func runMCPList(args []string, stdout, stderr io.Writer) error {
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	servers, err := client.ListMCPServers(ctx)
+	if err != nil {
+		return fmt.Errorf("list MCP servers: %w (run `crane start` first)", err)
+	}
+	if mode == outputJSON {
+		emitJSONLine(stdout, map[string]any{"servers": servers, "count": len(servers)})
+		return nil
+	}
+	if len(servers) == 0 {
+		fmt.Fprintln(stdout, "No MCP servers registered.")
+		return nil
+	}
+	for _, server := range servers {
+		fmt.Fprintf(stdout, "%s\t%s\tstatus=%s\tconnected=%t\ttools=%d\n",
+			server.ID, server.Transport, server.Status, server.Connected, server.ToolCount)
+	}
+	return nil
+}
+
+func runMCPAdd(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("mcp add", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	id := flags.String("id", "", "stable server identifier")
+	name := flags.String("name", "", "display name")
+	transport := flags.String("transport", "", "stdio or streamable_http")
+	command := flags.String("command", "", "allowed stdio executable")
+	url := flags.String("url", "", "Streamable HTTP endpoint")
+	authTokenEnv := flags.String("auth-token-env", "", "private environment variable name holding the bearer token")
+	allowRemote := flags.Bool("allow-remote-endpoint", false, "allow a non-loopback HTTP endpoint")
+	connectTimeout := flags.Float64("connect-timeout", 10, "connect timeout in seconds")
+	invokeTimeout := flags.Float64("invoke-timeout", 30, "invocation timeout in seconds")
+	var argsList, envFrom stringListFlag
+	flags.Var(&argsList, "arg", "stdio argument (repeatable)")
+	flags.Var(&envFrom, "env-from", "copy an environment variable by name, optionally KEY=SOURCE (repeatable)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("mcp add accepts no positional arguments")
+	}
+	config := localclient.MCPServerConfig{
+		ServerID:                 strings.TrimSpace(*id),
+		Name:                     strings.TrimSpace(*name),
+		Transport:                strings.TrimSpace(*transport),
+		Command:                  strings.TrimSpace(*command),
+		Args:                     []string(argsList),
+		URL:                      strings.TrimSpace(*url),
+		AuthTokenEnv:             strings.TrimSpace(*authTokenEnv),
+		ConnectTimeoutSeconds:    *connectTimeout,
+		InvocationTimeoutSeconds: *invokeTimeout,
+		AllowRemoteEndpoint:      *allowRemote,
+	}
+	if config.Name == "" {
+		config.Name = config.ServerID
+	}
+	if config.ServerID == "" || config.Transport == "" {
+		return errors.New("mcp add requires --id and --transport")
+	}
+	switch config.Transport {
+	case "stdio":
+		if config.Command == "" {
+			return errors.New("mcp add --transport stdio requires --command")
+		}
+		if config.URL != "" || config.AuthTokenEnv != "" || config.AllowRemoteEndpoint {
+			return errors.New("stdio servers cannot define HTTP options")
+		}
+	case "streamable_http":
+		if config.URL == "" {
+			return errors.New("mcp add --transport streamable_http requires --url")
+		}
+		if config.Command != "" || len(config.Args) > 0 {
+			return errors.New("HTTP servers cannot define process options")
+		}
+	default:
+		return fmt.Errorf("unsupported MCP transport %q", config.Transport)
+	}
+	if len(envFrom) > 0 {
+		if config.Transport != "stdio" {
+			return errors.New("HTTP servers cannot define process environment variables")
+		}
+		config.Env = map[string]string{}
+		for _, item := range envFrom {
+			key, source := item, item
+			if index := strings.Index(item, "="); index >= 0 {
+				key, source = strings.TrimSpace(item[:index]), strings.TrimSpace(item[index+1:])
+			}
+			value, ok := os.LookupEnv(source)
+			if !ok {
+				return fmt.Errorf("environment variable %q is not set", source)
+			}
+			config.Env[key] = value
+		}
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	serverID, envKeys, err := client.AddMCPServer(ctx, config)
+	if err != nil {
+		return fmt.Errorf("add MCP server: %w", err)
+	}
+	fmt.Fprintf(stdout, "Registered MCP server %s (env keys: %s)\n", serverID, strings.Join(envKeys, ","))
+	return nil
+}
+
+func runMCPRemove(args []string, stdout, stderr io.Writer) error {
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: crane mcp remove <server-id>")
+	}
+	client, err := localclient.New()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := client.RemoveMCPServer(ctx, strings.TrimSpace(args[0])); err != nil {
+		return fmt.Errorf("remove MCP server: %w", err)
+	}
+	fmt.Fprintf(stdout, "Removed MCP server %s\n", strings.TrimSpace(args[0]))
 	return nil
 }
 
@@ -1615,13 +2107,14 @@ type mcpDoctor struct {
 }
 
 type ollamaDoctor struct {
-	Installed             bool   `json:"installed"`
-	BaseURL               string `json:"base_url"`
-	Reachable             bool   `json:"reachable"`
-	ConfiguredModel       string `json:"configured_model"`
-	ModelAvailable        bool   `json:"model_available"`
-	AvailableModelCount   int    `json:"available_model_count"`
-	ProviderInitializable bool   `json:"provider_initializable"`
+	Installed             bool     `json:"installed"`
+	BaseURL               string   `json:"base_url"`
+	Reachable             bool     `json:"reachable"`
+	ConfiguredModel       string   `json:"configured_model"`
+	ModelAvailable        bool     `json:"model_available"`
+	AvailableModelCount   int      `json:"available_model_count"`
+	AvailableModels       []string `json:"available_models"`
+	ProviderInitializable bool     `json:"provider_initializable"`
 }
 
 type doctorIssue struct {
@@ -1832,6 +2325,9 @@ func collectDoctorReport() doctorReport {
 		},
 		Runtime: runtimeDoctor{Modules: map[string]bool{}},
 		MCP:     mcpDoctor{Modules: map[string]bool{}},
+	}
+	if err := runtimeenv.ApplyConfig(); err != nil {
+		report.addIssue("configuration_invalid", err.Error())
 	}
 	if active, ok := runtimeenv.ActiveVersion(details.InstallRoot); ok {
 		report.Installation.ActiveVersion = active

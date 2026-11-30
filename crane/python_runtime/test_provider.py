@@ -629,6 +629,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(report["ollama"]["model_available"])
         self.assertTrue(report["ollama"]["provider_initializable"])
         self.assertEqual(report["ollama"]["configured_model"], "crane-test:latest")
+        self.assertEqual(report["ollama"]["available_models"], ["crane-test:latest"])
 
     def test_diagnostics_separate_connectivity_from_missing_model(self) -> None:
         with patch.dict(os.environ, OLLAMA_ENV, clear=True), \

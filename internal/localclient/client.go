@@ -17,6 +17,7 @@ import (
 
 	"crane/localapi"
 	"crane/localauth"
+	"crane/mcpruntime"
 	"crane/persistence"
 )
 
@@ -52,6 +53,39 @@ func (c *Client) Health(ctx context.Context) (localapi.HealthResponse, error) {
 		return response, err
 	}
 	return response, nil
+}
+
+// Shutdown asks the supervisor to stop gracefully through the authenticated API.
+func (c *Client) Shutdown(ctx context.Context) error {
+	data, err := c.do(ctx, http.MethodPost, "/v1/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Accepted bool `json:"accepted"`
+	}
+	if err := unmarshalEnvelope(data, &response); err != nil {
+		return err
+	}
+	if !response.Accepted {
+		return errors.New("supervisor did not accept the shutdown request")
+	}
+	return nil
+}
+
+// ListTasks returns persisted task summaries through the authenticated API.
+func (c *Client) ListTasks(ctx context.Context) ([]persistence.TaskRecord, error) {
+	var response struct {
+		Tasks []persistence.TaskRecord `json:"tasks"`
+	}
+	data, err := c.do(ctx, http.MethodGet, "/v1/tasks", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := unmarshalEnvelope(data, &response); err != nil {
+		return nil, err
+	}
+	return response.Tasks, nil
 }
 
 // CreateTask submits one task to the running supervisor.
@@ -299,6 +333,84 @@ func (c *Client) StreamTaskEvents(ctx context.Context, taskID string, after int6
 		return err
 	}
 	return nil
+}
+
+// MCPServerConfig is the API-safe configuration accepted by the supervisor.
+// Environment values are referenced by name only when possible; secret values
+// are never returned by the API.
+type MCPServerConfig struct {
+	ServerID                 string            `json:"server_id"`
+	Name                     string            `json:"name"`
+	Transport                string            `json:"transport"`
+	Command                  string            `json:"command,omitempty"`
+	Args                     []string          `json:"args,omitempty"`
+	Env                      map[string]string `json:"env,omitempty"`
+	URL                      string            `json:"url,omitempty"`
+	AuthTokenEnv             string            `json:"auth_token_env,omitempty"`
+	ConnectTimeoutSeconds    float64           `json:"connect_timeout_seconds,omitempty"`
+	InvocationTimeoutSeconds float64           `json:"invocation_timeout_seconds,omitempty"`
+	AllowRemoteEndpoint      bool              `json:"allow_remote_endpoint,omitempty"`
+}
+
+// ListMCPServers returns configured servers with API-safe summaries only.
+func (c *Client) ListMCPServers(ctx context.Context) ([]mcpruntime.ServerStatus, error) {
+	var response struct {
+		Servers []mcpruntime.ServerStatus `json:"servers"`
+	}
+	data, err := c.do(ctx, http.MethodGet, "/v1/mcp/servers", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := unmarshalEnvelope(data, &response); err != nil {
+		return nil, err
+	}
+	return response.Servers, nil
+}
+
+// AddMCPServer registers one server through the supervisor-owned controller.
+func (c *Client) AddMCPServer(ctx context.Context, config MCPServerConfig) (string, []string, error) {
+	body, err := json.Marshal(config)
+	if err != nil {
+		return "", nil, err
+	}
+	var response struct {
+		ServerID string   `json:"server_id"`
+		EnvKeys  []string `json:"env_keys"`
+	}
+	data, err := c.do(ctx, http.MethodPost, "/v1/mcp/servers", body)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := unmarshalEnvelope(data, &response); err != nil {
+		return "", nil, err
+	}
+	return response.ServerID, response.EnvKeys, nil
+}
+
+// RemoveMCPServer removes one server through the supervisor-owned controller.
+func (c *Client) RemoveMCPServer(ctx context.Context, id string) error {
+	if !validMCPID(id) {
+		return errors.New("invalid MCP server id")
+	}
+	_, err := c.do(ctx, http.MethodDelete, "/v1/mcp/servers/"+id, nil)
+	return err
+}
+
+func validMCPID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for index, r := range id {
+		letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		digit := r >= '0' && r <= '9'
+		if !letter && !digit && r != '_' && r != '.' && r != '-' {
+			return false
+		}
+		if index == 0 && !letter && !digit {
+			return false
+		}
+	}
+	return true
 }
 
 // MCPStatus reports live MCP controller state.

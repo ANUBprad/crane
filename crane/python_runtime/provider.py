@@ -974,6 +974,7 @@ def collect_diagnostics(env: Optional[Mapping[str, str]] = None) -> Dict[str, An
         "configured_model": DEFAULT_MODEL,
         "model_available": False,
         "available_model_count": 0,
+        "available_models": [],
         "provider_initializable": False,
     }
     issues: List[Dict[str, str]] = []
@@ -989,9 +990,10 @@ def collect_diagnostics(env: Optional[Mapping[str, str]] = None) -> Dict[str, An
             "configured_model": config.model,
         })
         try:
-            models = fetch_ollama_models(config)
+            models = sorted(fetch_ollama_models(config))
             ollama["reachable"] = True
             ollama["available_model_count"] = len(models)
+            ollama["available_models"] = models
             if model_is_available(config.model, models):
                 ollama["model_available"] = True
             else:

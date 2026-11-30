@@ -773,6 +773,60 @@ func TestEventStreamResumesFromLastEventIDHeader(t *testing.T) {
 	}
 }
 
+type recordingShutdownController struct {
+	calls chan struct{}
+}
+
+func (r *recordingShutdownController) RequestShutdown() error {
+	select {
+	case r.calls <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestShutdownRouteRequiresAuthAndCallsSupervisorOnce(t *testing.T) {
+	state := newTestState(t)
+	shutdown := &recordingShutdownController{calls: make(chan struct{}, 4)}
+	server := state.newServer(t)
+	server.SetShutdownController(shutdown)
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	status, _, body := apiRequest(t, client, httpServer.URL, http.MethodPost, "/v1/shutdown", "", nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated shutdown status = %d, body = %s", status, body)
+	}
+	for i := 0; i < 2; i++ {
+		status, _, body = apiRequest(t, client, httpServer.URL, http.MethodPost, "/v1/shutdown", state.token, nil)
+		if status != http.StatusAccepted {
+			t.Fatalf("shutdown status = %d, body = %s", status, body)
+		}
+	}
+	select {
+	case <-shutdown.calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown controller was not called")
+	}
+	select {
+	case <-shutdown.calls:
+		t.Fatal("shutdown controller was called more than once")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestShutdownRouteUnavailableWithoutController(t *testing.T) {
+	state := newTestState(t)
+	httpServer := httptest.NewServer(state.newServer(t))
+	defer httpServer.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	status, _, body := apiRequest(t, client, httpServer.URL, http.MethodPost, "/v1/shutdown", state.token, nil)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown status = %d, body = %s", status, body)
+	}
+}
+
 func TestEventStreamExpiredCursorReturnsTaskSnapshot(t *testing.T) {
 	state := newTestState(t)
 	for i := 0; i < 1010; i++ {

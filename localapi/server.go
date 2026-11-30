@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"crane/localauth"
@@ -57,6 +58,12 @@ type TaskController interface {
 	SubscribeTaskEvents(id string, after int64) (<-chan persistence.TaskEvent, func(), error)
 }
 
+// ShutdownController is the supervisor-owned graceful shutdown surface. It is
+// kept separate from HTTP so the API never owns process lifecycle decisions.
+type ShutdownController interface {
+	RequestShutdown() error
+}
+
 // RuntimeStatus reports the actual Python runtime probe result.
 type RuntimeStatus struct {
 	Available bool   `json:"available"`
@@ -79,6 +86,8 @@ type Server struct {
 	supervisor    func() bool
 	controller    TaskController
 	mcp           MCPController
+	shutdown      ShutdownController
+	shutdownOnce  sync.Once
 	httpSrv       *http.Server
 	listener      net.Listener
 	serveErr      chan error
@@ -151,6 +160,12 @@ func NewServer(
 		s.conversations = conv
 	}
 	return s, nil
+}
+
+// SetShutdownController attaches the supervisor-owned shutdown surface. A nil
+// controller leaves the shutdown route unavailable.
+func (s *Server) SetShutdownController(controller ShutdownController) {
+	s.shutdown = controller
 }
 
 // Start binds to 127.0.0.1 on port and begins serving in the background.
@@ -257,6 +272,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path
 	switch {
+	case path == "/v1/shutdown":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if rejectQueryAndBody(w, r) {
+			return
+		}
+		s.handleShutdown(w)
+
 	case path == "/v1/health":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -719,6 +744,25 @@ func drainSSEEvents(w http.ResponseWriter, flusher http.Flusher, events <-chan p
 			return
 		}
 	}
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter) {
+	if s.shutdown == nil {
+		writeError(w, http.StatusServiceUnavailable, "shutdown_unavailable")
+		return
+	}
+	writeData(w, http.StatusAccepted, struct {
+		Accepted bool `json:"accepted"`
+	}{Accepted: true})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	s.shutdownOnce.Do(func() {
+		go func() {
+			_ = s.shutdown.RequestShutdown()
+			_ = s.Shutdown()
+		}()
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter) {
