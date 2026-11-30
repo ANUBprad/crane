@@ -101,6 +101,8 @@ class PlanStep:
     risk_classification: str = "low"
     approval_required: bool = False
     completion_criteria: str = ""
+    confidence: float = 1.0
+    clarifying_question: str = ""
     status: str = "pending"  # pending|running|completed|failed|skipped|waiting_approval|waiting_input
 
     def to_dict(self) -> Dict[str, Any]:
@@ -114,6 +116,8 @@ class PlanStep:
             "risk_classification": self.risk_classification,
             "approval_required": bool(self.approval_required),
             "completion_criteria": self.completion_criteria,
+            "confidence": float(self.confidence),
+            "clarifying_question": self.clarifying_question,
             "status": self.status,
         }
 
@@ -129,6 +133,8 @@ class PlanStep:
             risk_classification=str(data.get("risk_classification") or "low"),
             approval_required=bool(data.get("approval_required", False)),
             completion_criteria=str(data.get("completion_criteria") or ""),
+            confidence=max(0.0, min(1.0, float(data.get("confidence", 1.0) or 0.0))),
+            clarifying_question=str(data.get("clarifying_question") or ""),
             status=str(data.get("status") or "pending"),
         )
 

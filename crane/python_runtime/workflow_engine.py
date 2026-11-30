@@ -317,11 +317,25 @@ def _available_tools(manager: Optional[MCPManager]) -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = []
     if manager is None:
         return tools
+    server_names: Dict[str, str] = {}
+    try:
+        configs = manager.configs()  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
+        configs = []
+    for config in configs:
+        if isinstance(config, dict):
+            server_id = str(config.get("server_id") or "")
+            server_names[server_id] = str(config.get("name") or "")
+        else:
+            server_id = str(getattr(config, "server_id", "") or "")
+            server_names[server_id] = str(getattr(config, "name", "") or "")
     for record in manager.tools():
         try:
-            tools.append(record.to_dict())
+            entry = record.to_dict()
         except Exception:
-            tools.append({"name": getattr(record, "name", "unknown"), "server_id": getattr(record, "server_id", "")})
+            entry = {"name": getattr(record, "name", "unknown"), "server_id": getattr(record, "server_id", "")}
+        entry["server_name"] = server_names.get(str(record.server_id or ""), "")
+        tools.append(entry)
     return tools
 
 
@@ -356,6 +370,273 @@ def _tool_index(manager: Optional[MCPManager]) -> Dict[str, Dict[str, Any]]:
         if raw_counts.get(raw_name, 0) == 1:
             index.setdefault(raw_name, entry)
     return index
+
+
+_CAPABILITY_VERBS: Dict[str, Tuple[str, ...]] = {
+    "retrieve": (
+        "retrieve", "get", "fetch", "read", "query", "search", "find",
+        "lookup", "load", "inspect", "list",
+    ),
+    "transform": (
+        "transform", "convert", "normalize", "format", "derive", "compute",
+        "summarize", "translate",
+    ),
+    "submit": (
+        "submit", "send", "post", "write", "store", "save", "create",
+        "update", "publish", "transmit", "push", "put", "apply", "set",
+    ),
+}
+_PLAN_STOPWORDS = {
+    "a", "an", "and", "another", "from", "in", "into", "it", "of", "on",
+    "one", "or", "other", "returned", "second", "service", "services",
+    "that", "the", "then", "this", "to", "use", "using", "value", "values",
+    "with", "connected", "available", "actual", "result", "results",
+}
+_OBJECTIVE_CLAUSE_RE = re.compile(
+    r"\b(?:then|next|after that|afterwards|and then)\b\s*|[,;]\s*|\band\s+",
+    re.IGNORECASE,
+)
+
+
+def _word_tokens(text: Any) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
+def _tool_descriptor(tool: Dict[str, Any]) -> str:
+    """Build a bounded capability description from safe MCP tool metadata."""
+    parts: List[str] = [
+        str(tool.get("model_name") or ""),
+        str(tool.get("name") or ""),
+        str(tool.get("server_id") or ""),
+        str(tool.get("server_name") or ""),
+        str(tool.get("description") or ""),
+    ]
+    schema = tool.get("input_schema")
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for key, value in properties.items():
+                parts.append(str(key))
+                if isinstance(value, dict):
+                    parts.append(str(value.get("description") or ""))
+                    parts.append(str(value.get("type") or ""))
+    annotations = tool.get("annotations")
+    if isinstance(annotations, dict):
+        for key in ("readOnlyHint", "destructiveHint", "openWorldHint", "title"):
+            if key in annotations:
+                parts.append(str(annotations.get(key)))
+    parts.append(str(tool.get("policy_class") or ""))
+    return " ".join(part for part in parts if part)[:6000]
+
+
+def _intent_scores(text: Any) -> Dict[str, int]:
+    tokens = _word_tokens(text)
+    return {
+        intent: sum(1 for verb in verbs if verb in tokens)
+        for intent, verbs in _CAPABILITY_VERBS.items()
+    }
+
+
+def _intent_from_text(text: Any) -> str:
+    scores = _intent_scores(text)
+    best = max(scores, key=lambda key: scores[key])
+    return best if scores[best] > 0 else ""
+
+
+def _split_objective_clauses(objective: str) -> List[str]:
+    normalized = re.sub(r"\s+", " ", str(objective or "")).strip()
+    if not normalized:
+        return []
+    return [
+        clause.strip(" .;,")
+        for clause in _OBJECTIVE_CLAUSE_RE.split(normalized)
+        if clause.strip(" .;,")
+    ][:MAX_EXECUTION_STEPS]
+
+
+def _best_tool_for_intent(
+    text: Any,
+    intent: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+    used_tools: set[str],
+    used_servers: set[str],
+    require_distinct_server: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    objective_tokens = _word_tokens(text) - _PLAN_STOPWORDS
+    best: Optional[Dict[str, Any]] = None
+    best_score = 0
+    for name, tool in tools_by_name.items():
+        if name in used_tools:
+            continue
+        descriptor = _tool_descriptor(tool)
+        if _intent_scores(descriptor).get(intent, 0) == 0:
+            continue
+        tool_tokens = _word_tokens(descriptor)
+        score = 1 + len(objective_tokens & tool_tokens)
+        if require_distinct_server and str(tool.get("server_id") or "") in used_servers:
+            score -= 100
+        annotations = tool.get("annotations")
+        read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+        if intent == "submit" and read_only:
+            score -= 10
+        if score > best_score:
+            best, best_score = tool, score
+    return best, best_score
+
+
+def _risk_for_selected_tool(name: str, tools_by_name: Dict[str, Dict[str, Any]]) -> Tuple[str, bool]:
+    risk, _ = _risk_for_tools([name], tools_by_name)
+    policy = str((tools_by_name.get(name) or {}).get("policy_class") or "approval_required")
+    return risk, policy != POLICY_ALLOWED
+
+
+def _plan_step_for_clause(
+    step_id: str,
+    clause: str,
+    intent: str,
+    tool_name: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+    dependencies: List[str],
+    score: int,
+) -> PlanStep:
+    risk, approval = _risk_for_selected_tool(tool_name, tools_by_name)
+    return PlanStep(
+        step_id=step_id,
+        description=f"Use an available connected-service capability to {clause}.",
+        expected_outcome=f"The requested outcome is achieved: {clause}.",
+        dependencies=list(dependencies),
+        required_capabilities=[intent],
+        required_tools=[tool_name],
+        risk_classification=risk,
+        approval_required=approval,
+        completion_criteria=f"Actual tool evidence verifies that the objective was achieved: {clause}.",
+        confidence=min(0.95, 0.65 + max(0, score) * 0.05),
+    )
+
+
+def _capability_plan(objective: str, tools_by_name: Dict[str, Dict[str, Any]]) -> List[PlanStep]:
+    """Plan from MCP metadata and outcome clauses without hardcoded tool names."""
+    if not tools_by_name:
+        return []
+    steps: List[PlanStep] = []
+    used_tools: set[str] = set()
+    used_servers: set[str] = set()
+    for clause in _split_objective_clauses(objective):
+        scores = _intent_scores(clause)
+        if not any(scores.values()):
+            continue
+        intent = max(scores, key=lambda key: scores[key])
+        require_distinct = (
+            bool(re.search(r"\b(?:another|different|second|other)\b", clause, re.IGNORECASE))
+            and bool(used_servers)
+        )
+        tool, score = _best_tool_for_intent(
+            clause, intent, tools_by_name, used_tools, used_servers, require_distinct,
+        )
+        if tool is None:
+            break
+        name = str(tool.get("model_name") or tool.get("name") or "")
+        if not name:
+            break
+        step = _plan_step_for_clause(
+            f"capability_{len(steps) + 1}",
+            clause,
+            intent,
+            name,
+            tools_by_name,
+            [steps[-1].step_id] if steps else [],
+            score,
+        )
+        steps.append(step)
+        used_tools.add(name)
+        used_servers.add(str(tool.get("server_id") or ""))
+        if len(steps) >= MAX_EXECUTION_STEPS - 1:
+            break
+    if not steps:
+        return []
+    steps.append(PlanStep(
+        step_id="verify_and_summarize",
+        description="Verify the actual tool evidence and summarize the outcome against the objective.",
+        expected_outcome="A grounded summary based only on verified tool results.",
+        dependencies=[steps[-1].step_id],
+        required_capabilities=["verification"],
+        required_tools=[],
+        risk_classification="low",
+        approval_required=False,
+        completion_criteria="Summary distinguishes verified results, failures, and remaining gaps.",
+    ))
+    return _normalize_plan_risk(steps, tools_by_name)
+
+
+def _normalize_plan_risk(
+    plan: List[PlanStep], tools_by_name: Dict[str, Dict[str, Any]]
+) -> List[PlanStep]:
+    for step in plan:
+        risk, approval = _risk_for_tools(step.required_tools, tools_by_name)
+        if step.required_tools:
+            approval = any(
+                str((tools_by_name.get(name) or {}).get("policy_class") or "")
+                != POLICY_ALLOWED
+                for name in step.required_tools
+            )
+        step.risk_classification = risk
+        step.approval_required = bool(approval)
+    return plan
+
+
+def _ground_plan_tools(
+    plan: List[PlanStep],
+    objective: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> Tuple[List[PlanStep], bool]:
+    """Bind model-authored steps to tools selected from metadata, not guesswork."""
+    used_tools: set[str] = set()
+    used_servers: set[str] = set()
+    ambiguous = False
+    for step in plan:
+        if not step.required_tools and not step.required_capabilities:
+            continue
+        text = " ".join([
+            objective,
+            step.description,
+            step.expected_outcome,
+            " ".join(step.required_capabilities),
+        ])
+        require_distinct = bool(re.search(r"\b(?:another|different|second|other)\b", text, re.IGNORECASE))
+        tool, score = _best_tool_for_intent(
+            text, _intent_from_text(text), tools_by_name, used_tools, used_servers,
+            require_distinct and bool(used_servers),
+        )
+        if tool is not None:
+            name = str(tool.get("model_name") or tool.get("name") or "")
+            step.required_tools = [name]
+            step.required_capabilities = [_intent_from_text(text)]
+            step.confidence = min(0.95, max(step.confidence, 0.65 + max(0, score) * 0.05))
+            step.clarifying_question = ""
+            used_tools.add(name)
+            used_servers.add(str(tool.get("server_id") or ""))
+            continue
+        if step.required_tools and all(name in tools_by_name for name in step.required_tools):
+            step.confidence = max(step.confidence, 0.7)
+            continue
+        step.required_tools = []
+        step.confidence = 0.0
+        step.clarifying_question = (
+            f"Which connected service capability should be used to {step.description.rstrip('.')}?"
+        )
+        ambiguous = True
+    return _normalize_plan_risk(plan, tools_by_name), ambiguous
+
+
+def _plan_requires_clarification(plan: List[PlanStep]) -> Optional[str]:
+    for step in plan:
+        if step.clarifying_question:
+            return step.clarifying_question
+        if step.required_tools and step.confidence < 0.6:
+            return (
+                f"Which connected service capability should be used to {step.description.rstrip('.')}?"
+            )
+    return None
 
 
 def _find_tool(manager: Optional[MCPManager], name: str) -> Optional[Dict[str, Any]]:
@@ -1097,15 +1378,24 @@ async def _build_plan_with_model(state: WorkflowState, tools: List[Dict[str, Any
         return None
     tool_desc = [{
         "name": t.get("model_name") or t.get("name"),
+        "raw_name": t.get("name", ""),
         "server_id": t.get("server_id") or "",
+        "server_name": t.get("server_name") or "",
         "description": t.get("description", ""),
+        "input_schema": t.get("input_schema") or {},
+        "annotations": t.get("annotations") or {},
         "policy_class": t.get("policy_class", ""),
     } for t in tools[:40]]
     prompt = (
-        "Create a JSON execution plan for this objective. Return ONLY JSON with key 'steps' as an array. "
+        "Create a JSON execution plan for a user objective. Return ONLY JSON with key 'steps' as an array. "
         "Each step must have: step_id, description, expected_outcome, dependencies (array of step_id), "
-        "required_capabilities (array), required_tools (array of exact available tool names), risk_classification (low|medium|high), "
-        "approval_required (boolean), completion_criteria. Do not invent tools. Use empty required_tools for reasoning/verification steps.\n\n"
+        "required_capabilities (array of semantic capabilities), required_tools (array of exact available tool names), "
+        "risk_classification (low|medium|high), approval_required (boolean), completion_criteria, confidence (0-1), "
+        "clarifying_question (empty when confident). Select tools from their names, descriptions, input schemas, "
+        "server identity and the objective's requested outcomes; do not require the user to name internal tools. "
+        "Order dependent steps so earlier real results are available to later steps. Do not invent tools. "
+        "Use empty required_tools only for reasoning/verification steps. If no available tool confidently matches "
+        "an outcome, set confidence below 0.6 and ask one specific clarifying question.\n\n"
         f"Objective: {state.objective}\nAvailable tools: {json.dumps(tool_desc, ensure_ascii=False)}\n"
     )
     try:
@@ -1143,6 +1433,8 @@ async def _build_plan_with_model(state: WorkflowState, tools: List[Dict[str, Any
                 risk_classification=str(raw.get("risk_classification") or "low").lower(),
                 approval_required=bool(raw.get("approval_required", False)),
                 completion_criteria=str(raw.get("completion_criteria") or "").strip()[:500],
+                confidence=max(0.0, min(1.0, float(raw.get("confidence", 0.8) or 0.0))),
+                clarifying_question=str(raw.get("clarifying_question") or "").strip()[:500],
             ))
         return plan or None
     except WorkflowCancelled:
@@ -1191,10 +1483,34 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
     else:
         use_model_planning = selected_provider() == "ollama"
         # Pass the namespace-aware index so the planner sees exact model-visible
-        # tool names instead of raw names shared by several MCP servers.
-        plan = await _build_plan_with_model(state, list(tools_by_name.values())) if use_model_planning else None
-        if plan is None:
-            plan = _default_plan(state.objective, tools_by_name)
+        # tool names, schemas, annotations and server identity.
+        model_plan = await _build_plan_with_model(state, list(tools_by_name.values())) if use_model_planning else None
+        plan: List[PlanStep] = []
+        if model_plan:
+            plan, ambiguous = _ground_plan_tools(model_plan, state.objective, tools_by_name)
+            if ambiguous or not any(step.required_tools for step in plan):
+                plan = _capability_plan(state.objective, tools_by_name)
+        else:
+            plan = _capability_plan(state.objective, tools_by_name)
+        if not plan:
+            if tools_by_name and any(_intent_scores(state.objective).values()):
+                plan = [PlanStep(
+                    step_id="clarification_required",
+                    description="Identify a connected service capability that can satisfy the objective.",
+                    expected_outcome="The user identifies the missing capability or service.",
+                    dependencies=[],
+                    required_capabilities=[],
+                    required_tools=[],
+                    risk_classification="low",
+                    approval_required=False,
+                    completion_criteria="A specific connected-service capability is available.",
+                    confidence=0.0,
+                    clarifying_question=(
+                        "No connected tool metadata matches this objective. Which connected service capability should be used?"
+                    ),
+                )]
+            else:
+                plan = _default_plan(state.objective, tools_by_name)
         explicit_plan = _plan_from_explicit_tools(state.objective, tools_by_name)
         if explicit_plan:
             plan = explicit_plan
@@ -1211,6 +1527,19 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
             return state_to_checkpoint(state)
         plan = repaired
         _event(state.task_id, "plan_repaired", {"reason": err})
+
+    question = _plan_requires_clarification(plan)
+    if question:
+        _mark_terminal(
+            state,
+            ExecutionStatus.WAITING_FOR_USER_INPUT,
+            "Clarification required",
+            question,
+        )
+        state.current_step = "clarification_required"
+        _event(state.task_id, "clarification_required", {"question": question})
+        _persist_task_state(state)
+        return state_to_checkpoint(state)
 
     _set_plan(state, plan)
     state.plan_revisions += 1

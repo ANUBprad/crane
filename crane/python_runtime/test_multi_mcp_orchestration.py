@@ -115,6 +115,79 @@ class ToolNamespaceTests(unittest.TestCase):
         self.assertEqual(plan[1].dependencies, [plan[0].step_id])
         self.assertFalse(any(step.approval_required for step in plan))
 
+    def test_capability_plan_uses_metadata_for_outcome_based_objective(self) -> None:
+        tools = {
+            "source_get_record": {
+                "model_name": "source_get_record", "name": "get_record",
+                "server_id": "source", "server_name": "Record source",
+                "description": "Retrieve a stored record and its current value.",
+                "input_schema": {"type": "object", "properties": {"record_id": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True}, "policy_class": "allowed",
+            },
+            "source_transform_value": {
+                "model_name": "source_transform_value", "name": "transform_value",
+                "server_id": "source", "server_name": "Record source",
+                "description": "Transform a returned value into a normalized value.",
+                "input_schema": {"type": "object", "properties": {"value": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True}, "policy_class": "allowed",
+            },
+            "sink_submit_value": {
+                "model_name": "sink_submit_value", "name": "submit_value",
+                "server_id": "sink", "server_name": "Submission sink",
+                "description": "Submit a value to the connected service.",
+                "input_schema": {"type": "object", "properties": {"value": {"type": "string"}}},
+                "annotations": {}, "policy_class": "approval_required",
+            },
+        }
+        objective = (
+            "Retrieve a record from one connected service, transform the returned value, "
+            "and submit it to another connected service."
+        )
+
+        plan = workflow_engine._capability_plan(objective, tools)
+
+        tool_steps = [step for step in plan if step.required_tools]
+        self.assertEqual(
+            [step.required_tools for step in tool_steps],
+            [["source_get_record"], ["source_transform_value"], ["sink_submit_value"]],
+        )
+        self.assertEqual(tool_steps[1].dependencies, [tool_steps[0].step_id])
+        self.assertEqual(tool_steps[2].dependencies, [tool_steps[1].step_id])
+        self.assertFalse(tool_steps[0].approval_required)
+        self.assertTrue(tool_steps[-1].approval_required)
+        self.assertIsNone(workflow_engine._plan_requires_clarification(plan))
+
+    def test_model_plan_tools_are_grounded_in_available_metadata(self) -> None:
+        tools = {
+            "source_get_record": {
+                "model_name": "source_get_record", "name": "get_record",
+                "server_id": "source", "server_name": "Record source",
+                "description": "Retrieve a stored record and its current value.",
+                "input_schema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True}, "policy_class": "allowed",
+            },
+        }
+        plan = [make_step(
+            "retrieve", "Retrieve a record from a connected service.", ["invented_tool"],
+        )]
+
+        grounded, ambiguous = workflow_engine._ground_plan_tools(
+            plan, "Retrieve a record from a connected service.", tools,
+        )
+
+        self.assertFalse(ambiguous)
+        self.assertEqual(grounded[0].required_tools, ["source_get_record"])
+        self.assertGreaterEqual(grounded[0].confidence, 0.6)
+
+    def test_low_confidence_plan_requests_clarification(self) -> None:
+        step = make_step("retrieve", "Retrieve a record from an unnamed service.")
+        step.clarifying_question = "Which connected service stores the record?"
+
+        self.assertEqual(
+            workflow_engine._plan_requires_clarification([step]),
+            "Which connected service stores the record?",
+        )
+
     def test_provider_observation_matches_authoritative_invocation(self) -> None:
         text = '{\n  "echo": "MATCH-TOKEN"\n}'
         call = {
