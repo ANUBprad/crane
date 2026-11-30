@@ -30,8 +30,8 @@ var (
 	mcpEnvKeyPattern       = regexp.MustCompile(`^CRANE_MCP_[A-Z0-9_]{1,127}$`)
 	mcpAuthTokenEnvPattern = regexp.MustCompile(`^CRANE_MCP_[A-Z0-9_]{1,127}$`)
 	mcpSecretKeyPattern    = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|PRIVATE)`)
-	mcpDangerousArg     = regexp.MustCompile(`(?i)^(-c|-m|--eval|--exec|-e|--command)$`)
-	mcpSecretInText     = regexp.MustCompile(`(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]+|(token|secret|password|api[_-]?key|credential)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&}\)]+))`)
+	mcpDangerousArg        = regexp.MustCompile(`(?i)^(-c|-m|--eval|--exec|-e|--command)$`)
+	mcpSecretInText        = regexp.MustCompile(`(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]+|(token|secret|password|api[_-]?key|credential)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&}\)]+))`)
 )
 
 // MCPServerRecord is the persisted server configuration. Env values are kept
