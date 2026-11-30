@@ -58,6 +58,23 @@ class _RaisingSession:
         raise self.exc
 
 
+class _ListToolsSession:
+    def __init__(self, exc: Optional[BaseException] = None) -> None:
+        self.exc = exc
+        self.calls = 0
+
+    async def list_tools(self, cursor: Optional[str] = None) -> object:
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return mock.Mock(
+            tools=[Tool(name="get_record", description="Read a record.", inputSchema={
+                "type": "object", "properties": {},
+            })],
+            nextCursor=None,
+        )
+
+
 def _manager_for_payload(
     payload: Dict[str, object],
     policy_class: str = POLICY_ALLOWED,
@@ -314,6 +331,26 @@ class HTTPSessionRecoveryTest(unittest.TestCase):
         self.assertEqual(healthy.calls, 1)
         self.assertEqual(len(reconnects), 1)
         self.assertEqual(len(manager.invocations()), 1)
+
+    def test_http_discovery_recovers_once_after_transport_failure(self) -> None:
+        manager = MCPManager(task_id="task-http-discovery")
+        expired = _ListToolsSession(asyncio.TimeoutError())
+        healthy = _ListToolsSession()
+        _install_http_session(manager, "http-discovery", expired)
+        reconnects: List[int] = []
+
+        async def reconnect(managed: object) -> None:
+            reconnects.append(1)
+            setattr(managed, "session", healthy)
+            setattr(managed, "connected", True)
+
+        manager._start_connection_locked = reconnect  # type: ignore[method-assign]
+
+        tools = asyncio.run(manager.discover("http-discovery"))
+        self.assertEqual([tool.tool.name for tool in tools], ["get_record"])
+        self.assertEqual(expired.calls, 1)
+        self.assertEqual(healthy.calls, 1)
+        self.assertEqual(len(reconnects), 1)
 
     def test_approved_http_call_is_not_replayed_after_session_expiry(self) -> None:
         scope = action_fingerprint("task-http-approval", "http-approval", "get_record", {})

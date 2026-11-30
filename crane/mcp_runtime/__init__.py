@@ -828,7 +828,26 @@ class MCPManager:
                 raise MCPError("mcp_server_not_found", "MCP server is not registered")
             if not managed.connected or managed.session is None:
                 await self._connect_locked(managed)
-            managed.tools = await self._discover_locked(managed)
+            may_reconnect = managed.config.transport == TRANSPORT_STREAMABLE_HTTP
+            for attempt in range(2 if may_reconnect else 1):
+                try:
+                    managed.tools = await self._discover_locked(managed)
+                    break
+                except Exception as exc:
+                    normalized = self._normalize_error(exc, "mcp_discovery_failed")
+                    if (
+                        not may_reconnect
+                        or attempt != 0
+                        or normalized.code in {
+                            "mcp_authentication_failed",
+                            "mcp_authentication_missing",
+                            "mcp_invalid_configuration",
+                        }
+                    ):
+                        raise normalized from exc
+                    # Discovery is read-only, so one reconnect cannot repeat a
+                    # consequential action after a transport/session failure.
+                    await self._start_connection_locked(managed)
             self._emit("mcp_server_discovery", {
                 "server_id": server_id,
                 "tool_count": len(managed.tools),
