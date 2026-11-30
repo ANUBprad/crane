@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ReleaseRoot = (Join-Path (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path 'build\release'),
-    [string]$WorkspaceReleaseVersion = '0.1.3-rc3',
+    [string]$WorkspaceReleaseVersion = '0.1.3-rc4',
     [switch]$MinimalEnvironment
 )
 
