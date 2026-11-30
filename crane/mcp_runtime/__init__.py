@@ -827,32 +827,49 @@ class MCPManager:
                 await self._disconnect_locked(managed)
 
     @staticmethod
+    def _exception_chain(exc: BaseException) -> List[BaseException]:
+        """Flatten SDK task groups without trusting their messages."""
+        pending: List[BaseException] = [exc]
+        seen: set[int] = set()
+        found: List[BaseException] = []
+        while pending:
+            current = pending.pop(0)
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            found.append(current)
+            pending.extend(getattr(current, "exceptions", ()) or ())
+        return found
+
+    @staticmethod
     def _is_http_session_expired(exc: BaseException, transport: str) -> bool:
         """Recognize an expired Streamable HTTP session without trusting details."""
         if transport != TRANSPORT_STREAMABLE_HTTP:
             return False
-        if isinstance(exc, SDKMcpError) and "session terminated" in str(exc).lower():
-            return True
-        response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) == 404 and "session" in str(exc).lower():
-            return True
+        for candidate in MCPManager._exception_chain(exc):
+            if isinstance(candidate, SDKMcpError) and "session terminated" in str(candidate).lower():
+                return True
+            response = getattr(candidate, "response", None)
+            if getattr(response, "status_code", None) == 404 and "session" in str(candidate).lower():
+                return True
         return False
 
     @staticmethod
     def _normalize_error(exc: Exception, default_code: str) -> MCPError:
-        if isinstance(exc, MCPError):
-            return exc
-        if isinstance(exc, asyncio.TimeoutError):
-            return MCPError("mcp_invocation_timeout", "MCP tool invocation timed out")
-        response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) in {401, 403}:
-            return MCPError(
-                "mcp_authentication_failed",
-                "MCP endpoint rejected the configured credentials",
-            )
-        code = getattr(exc, "code", None)
-        if isinstance(code, str) and code:
-            return MCPError(code, redact(str(exc)))
+        for candidate in MCPManager._exception_chain(exc):
+            if isinstance(candidate, MCPError):
+                return candidate
+            if isinstance(candidate, asyncio.TimeoutError):
+                return MCPError("mcp_invocation_timeout", "MCP tool invocation timed out")
+            response = getattr(candidate, "response", None)
+            if getattr(response, "status_code", None) in {401, 403}:
+                return MCPError(
+                    "mcp_authentication_failed",
+                    "MCP endpoint rejected the configured credentials",
+                )
+            code = getattr(candidate, "code", None)
+            if isinstance(code, str) and code:
+                return MCPError(code, redact(str(candidate)))
         return MCPError(default_code, redact(f"MCP operation failed: {type(exc).__name__}"))
 
     async def _call_tool_locked(

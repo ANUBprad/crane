@@ -389,6 +389,17 @@ class HTTPAuthConfigurationTest(unittest.TestCase):
         self.assertEqual(normalized.code, "mcp_authentication_failed")
         self.assertNotIn("127.0.0.1", normalized.message)
 
+    def test_sdk_task_group_auth_failure_is_normalized(self) -> None:
+        class _HTTPStatusError(Exception):
+            def __init__(self) -> None:
+                super().__init__("403 Forbidden for http://127.0.0.1:8788/mcp")
+                self.response = mock.Mock(status_code=403)
+
+        grouped = ExceptionGroup("unhandled errors in a TaskGroup", [_HTTPStatusError()])
+        normalized = MCPManager._normalize_error(grouped, "mcp_connect_failed")
+        self.assertEqual(normalized.code, "mcp_authentication_failed")
+        self.assertNotIn("127.0.0.1", normalized.message)
+
 
 if __name__ == "__main__":
     unittest.main()
