@@ -885,8 +885,17 @@ async def _invoke_ollama_with_tools(
             try:
                 raw_output = await tool.ainvoke(arguments)
                 tool_text = _bounded_tool_result(raw_output, result_limit)
-            except Exception:  # noqa: BLE001 - never leak transport internals to the model
-                tool_text = "MCP tool call failed"
+            except Exception as exc:  # noqa: BLE001 - never leak transport internals to the model
+                # Preserve only policy-state categories, never raw transport or
+                # server text. Approval must remain distinguishable from a
+                # generic tool failure so the workflow can pause correctly.
+                lowered = str(exc).lower()
+                if "approval" in lowered:
+                    tool_text = "MCP tool call failed: This tool requires explicit approval for this exact action"
+                elif "timed out" in lowered or "timeout" in lowered:
+                    tool_text = "MCP tool call failed: tool timed out"
+                else:
+                    tool_text = "MCP tool call failed"
             status, error = _classify_tool_result(tool_text)
             if status == "succeeded":
                 convo.append(ToolMessage(content=tool_text, tool_call_id=call_id))

@@ -167,6 +167,7 @@ class MCPWorkflowTest(unittest.TestCase):
              mock.patch.object(protocol, "write_stdout", side_effect=write_stdout), \
              mock.patch.object(workflow_engine, "prepare_provider"), \
              mock.patch.object(workflow_engine, "warm_provider"), \
+             mock.patch.object(workflow_engine, "_build_plan_with_model", return_value=None), \
              mock.patch.object(workflow_engine, "invoke_with_tools", side_effect=fake_tool_model), \
              mock.patch.object(workflow_engine, "invoke_provider", side_effect=forbidden_fallback):
             outcome = asyncio.run(workflow_engine.execute_task(

@@ -29,6 +29,26 @@ class _PayloadSession:
         )
 
 
+class _ResultSession:
+    def __init__(self, result: object) -> None:
+        self.result = result
+        self.calls = 0
+
+    async def call_tool(self, tool_name: str, arguments: Dict[str, object], **kwargs: object) -> object:
+        self.calls += 1
+        return self.result
+
+
+class _RaisingSession:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+        self.calls = 0
+
+    async def call_tool(self, tool_name: str, arguments: Dict[str, object], **kwargs: object) -> object:
+        self.calls += 1
+        raise self.exc
+
+
 def _manager_for_payload(
     payload: Dict[str, object],
     policy_class: str = POLICY_ALLOWED,
@@ -51,6 +71,39 @@ def _manager_for_payload(
         server_id="srv", tool=tool, policy_class=policy_class,
     )
     return manager, session
+
+
+def _install_session(
+    manager: MCPManager,
+    server_id: str,
+    session: object,
+    policy_class: str = POLICY_ALLOWED,
+) -> None:
+    manager.add_config(MCPServerConfig(
+        server_id=server_id, name=server_id, transport="stdio", invocation_timeout_seconds=5,
+    ))
+    managed = manager._servers[server_id]
+    managed.connected = True
+    managed.session = session
+    tool = Tool(name="run_python", description="", inputSchema={
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    })
+    managed.tools["run_python"] = MCPToolRecord(
+        server_id=server_id, tool=tool, policy_class=policy_class,
+    )
+
+
+def _manager_for_session(
+    server_id: str,
+    session: object,
+    policy_class: str = POLICY_ALLOWED,
+    grants: Optional[List[str]] = None,
+) -> MCPManager:
+    manager = MCPManager(task_id="task-test", granted_fingerprints=grants)
+    _install_session(manager, server_id, session, policy_class)
+    return manager
 
 
 class ManagerResultClassificationTest(unittest.TestCase):
@@ -113,6 +166,83 @@ class ManagerResultClassificationTest(unittest.TestCase):
         second = asyncio.run(manager.invoke("srv", "run_python", {}))
         self.assertEqual(second.status, "blocked")
         self.assertEqual(session.calls, 1)
+
+
+class ManagerFailureIsolationTest(unittest.TestCase):
+    def test_transport_timeout_is_normalized_without_leaking_details(self) -> None:
+        session = _RaisingSession(asyncio.TimeoutError("httpx internal transport detail"))
+        manager = _manager_for_session("timeout-server", session)
+
+        record = asyncio.run(manager.invoke("timeout-server", "run_python", {}))
+
+        self.assertEqual(record.status, "failed")
+        self.assertIn("mcp_invocation_timeout", record.error or "")
+        self.assertIn("timed out", record.error or "")
+        self.assertNotIn("httpx", record.error or "")
+
+    def test_malformed_transport_output_is_classified(self) -> None:
+        session = _ResultSession({"not": "a CallToolResult"})
+        manager = _manager_for_session("malformed-server", session)
+
+        record = asyncio.run(manager.invoke("malformed-server", "run_python", {}))
+
+        self.assertEqual(record.status, "failed")
+        self.assertIn("mcp_malformed_result", record.error or "")
+
+    def test_approved_operation_failure_consumes_exact_grant(self) -> None:
+        scope = action_fingerprint("task-test", "delete-server", "run_python", {})
+        result = CallToolResult(
+            content=[TextContent(type="text", text=json.dumps({
+                "status": "failed",
+                "error": "delete rejected by device",
+            }))],
+            isError=True,
+        )
+        session = _ResultSession(result)
+        manager = _manager_for_session(
+            "delete-server", session, POLICY_APPROVAL_REQUIRED, [scope],
+        )
+
+        first = asyncio.run(manager.invoke("delete-server", "run_python", {}))
+        self.assertEqual(first.status, "failed")
+        self.assertIn("delete rejected by device", first.error or "")
+        self.assertNotIn(scope, manager.granted_fingerprints)
+
+        second = asyncio.run(manager.invoke("delete-server", "run_python", {}))
+        self.assertEqual(second.status, "blocked")
+        self.assertEqual(session.calls, 1)
+
+    def test_concurrent_independent_failures_keep_exact_invocation_identity(self) -> None:
+        manager = MCPManager(task_id="task-concurrent-failures")
+        timeout_session = _RaisingSession(asyncio.TimeoutError("timeout detail"))
+        malformed_session = _ResultSession({"unexpected": True})
+        healthy_session = _PayloadSession({"status": "succeeded"})
+        _install_session(manager, "timeout-server", timeout_session)
+        _install_session(manager, "malformed-server", malformed_session)
+        _install_session(manager, "healthy-server", healthy_session)
+
+        async def run() -> List[object]:
+            return await asyncio.gather(
+                manager.invoke("timeout-server", "run_python", {}, invocation_id="timeout-inv"),
+                manager.invoke("malformed-server", "run_python", {}, invocation_id="malformed-inv"),
+                manager.invoke("healthy-server", "run_python", {}, invocation_id="healthy-inv"),
+            )
+
+        records = asyncio.run(run())
+        by_id = {record.invocation_id: record for record in records}  # type: ignore[attr-defined]
+
+        self.assertEqual(
+            {record.server_id for record in by_id.values()},  # type: ignore[attr-defined]
+            {"timeout-server", "malformed-server", "healthy-server"},
+        )
+        self.assertEqual(by_id["timeout-inv"].status, "failed")  # type: ignore[attr-defined]
+        self.assertIn("mcp_invocation_timeout", by_id["timeout-inv"].error or "")  # type: ignore[attr-defined]
+        self.assertEqual(by_id["malformed-inv"].status, "failed")  # type: ignore[attr-defined]
+        self.assertIn("mcp_malformed_result", by_id["malformed-inv"].error or "")  # type: ignore[attr-defined]
+        self.assertEqual(by_id["healthy-inv"].status, "succeeded")  # type: ignore[attr-defined]
+        self.assertEqual(timeout_session.calls, 1)
+        self.assertEqual(malformed_session.calls, 1)
+        self.assertEqual(healthy_session.calls, 1)
 
 
 if __name__ == "__main__":

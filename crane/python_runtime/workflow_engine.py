@@ -27,6 +27,8 @@ from crane.mcp_runtime import (
     classify_tool,
     configure_manager,
     connect_all,
+    model_tool_name,
+    POLICY_ALLOWED,
     redact,
     shutdown_all,
 )
@@ -324,11 +326,35 @@ def _available_tools(manager: Optional[MCPManager]) -> List[Dict[str, Any]]:
 
 
 def _tool_index(manager: Optional[MCPManager]) -> Dict[str, Dict[str, Any]]:
+    """Index tools by collision-safe model name, with unambiguous raw aliases.
+
+    Two MCP servers may expose the same raw tool name. A bare-name index would
+    silently discard one server's tool and could route a step to the wrong
+    server. Model-visible names always include the server identity; bare names
+    are kept only when they identify exactly one discovered tool.
+    """
+    tools = _available_tools(manager)
+    pairs = [
+        (str(tool.get("server_id") or ""), str(tool.get("name") or ""))
+        for tool in tools
+        if str(tool.get("server_id") or "") and str(tool.get("name") or "")
+    ]
+    raw_counts: Dict[str, int] = {}
+    for _, raw_name in pairs:
+        raw_counts[raw_name] = raw_counts.get(raw_name, 0) + 1
+
     index: Dict[str, Dict[str, Any]] = {}
-    for tool in _available_tools(manager):
-        name = str(tool.get("name") or "")
-        if name:
-            index[name] = tool
+    for tool in tools:
+        server_id = str(tool.get("server_id") or "")
+        raw_name = str(tool.get("name") or "")
+        if not server_id or not raw_name:
+            continue
+        model_name = model_tool_name(server_id, raw_name, pairs)
+        entry = dict(tool)
+        entry["model_name"] = model_name
+        index[model_name] = entry
+        if raw_counts.get(raw_name, 0) == 1:
+            index.setdefault(raw_name, entry)
     return index
 
 
@@ -339,6 +365,18 @@ def _find_tool(manager: Optional[MCPManager], name: str) -> Optional[Dict[str, A
 
 
 def _record_result_text(value: Any) -> str:
+    if isinstance(value, str):
+        # Checkpoints can persist tool results as JSON strings. Unwrap the
+        # common {"text": ..., "structured": ...} envelope so dependent steps
+        # see the actual tool output instead of the envelope itself.
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+            except (TypeError, ValueError):
+                decoded = None
+            if isinstance(decoded, dict):
+                value = decoded
     if isinstance(value, dict):
         text = value.get("text")
         if isinstance(text, str):
@@ -365,7 +403,14 @@ def _tool_call_matches_invocation(call: Dict[str, Any], invocation: Dict[str, An
         return False
     call_result = _record_result_text(call.get("result"))
     invocation_result = _record_result_text(invocation.get("result"))
-    return not call_result or not invocation_result or call_result == invocation_result
+    if not call_result or not invocation_result or call_result == invocation_result:
+        return True
+    # Provider observations wrap tool output as {"value": ...} while durable
+    # MCP records use {"text": ..., "structured": ...}. Compare literal scalars
+    # so an observed call is not duplicated with a synthetic invocation ID.
+    call_values = {value for _, value in _exact_scalar_values(call.get("result"))}
+    invocation_values = {value for _, value in _exact_scalar_values(invocation.get("result"))}
+    return bool(call_values and invocation_values and call_values & invocation_values)
 
 
 def _normalize_tool_status(value: Any, result_text: str = "", error: Any = None) -> Tuple[str, Optional[str]]:
@@ -1050,7 +1095,12 @@ async def node_normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
 async def _build_plan_with_model(state: WorkflowState, tools: List[Dict[str, Any]]) -> Optional[List[PlanStep]]:
     if selected_provider() != "ollama":
         return None
-    tool_desc = [{"name": t.get("name"), "description": t.get("description", ""), "policy_class": t.get("policy_class", "")} for t in tools[:40]]
+    tool_desc = [{
+        "name": t.get("model_name") or t.get("name"),
+        "server_id": t.get("server_id") or "",
+        "description": t.get("description", ""),
+        "policy_class": t.get("policy_class", ""),
+    } for t in tools[:40]]
     prompt = (
         "Create a JSON execution plan for this objective. Return ONLY JSON with key 'steps' as an array. "
         "Each step must have: step_id, description, expected_outcome, dependencies (array of step_id), "
@@ -1139,10 +1189,15 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
         state.generation["workspace"] = state.workspace
         plan = _default_generation_plan(state)
     else:
-        use_model_planning = selected_provider() == "ollama" and not has_mcp
-        plan = await _build_plan_with_model(state, tools) if use_model_planning else None
+        use_model_planning = selected_provider() == "ollama"
+        # Pass the namespace-aware index so the planner sees exact model-visible
+        # tool names instead of raw names shared by several MCP servers.
+        plan = await _build_plan_with_model(state, list(tools_by_name.values())) if use_model_planning else None
         if plan is None:
             plan = _default_plan(state.objective, tools_by_name)
+        explicit_plan = _plan_from_explicit_tools(state.objective, tools_by_name)
+        if explicit_plan:
+            plan = explicit_plan
 
     ok, err = _validate_plan(state, plan, tools_by_name)
     if not ok:
@@ -1168,6 +1223,66 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
     return state_to_checkpoint(state)
 
 
+def _plan_from_explicit_tools(
+    objective: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> Optional[List[PlanStep]]:
+    """Bind explicitly named tools in the objective to an ordered plan.
+
+    Local planners can omit one of several named tools or merge them into a
+    single step. When the objective explicitly names discovered tools, those
+    names are binding: each gets its own dependency-ordered step so the later
+    step can reuse verified output from the earlier one.
+    """
+    if not tools_by_name or not objective:
+        return None
+    # Prohibitions such as "Do not use web_search" are not requested tools.
+    positive = re.split(r"\b(?:do not|don't|never|avoid)\b", objective, maxsplit=1, flags=re.IGNORECASE)[0]
+    by_lower = {name.lower(): name for name in tools_by_name}
+    alternation = "|".join(
+        re.escape(name) for name in sorted(tools_by_name, key=len, reverse=True)
+    )
+    if not alternation:
+        return None
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_])({alternation})(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+    requested: List[str] = []
+    seen: set[str] = set()
+    for match in pattern.finditer(positive):
+        name = by_lower.get(match.group(1).lower())
+        if name and name not in seen:
+            requested.append(name)
+            seen.add(name)
+    if not requested:
+        return None
+
+    steps: List[PlanStep] = []
+    for index, name in enumerate(requested, start=1):
+        entry = tools_by_name.get(name) or {}
+        step_id = re.sub(r"[^A-Za-z0-9_.:-]", "_", name)[:64] or f"explicit_tool_{index}"
+        base_id = step_id
+        suffix = 2
+        while any(step.step_id == step_id for step in steps):
+            step_id = f"{base_id}_{suffix}"
+            suffix += 1
+        risk, approval = _risk_for_tools([name], tools_by_name)
+        approval = str(entry.get("policy_class") or "") != POLICY_ALLOWED
+        steps.append(PlanStep(
+            step_id=step_id,
+            description=f"Call the explicitly requested tool {name} and capture its exact result.",
+            expected_outcome=f"{name} returns a real, inspectable tool result.",
+            dependencies=[steps[-1].step_id] if steps else [],
+            required_capabilities=[],
+            required_tools=[name],
+            risk_classification=risk,
+            approval_required=bool(approval),
+            completion_criteria=f"{name} produced a successful tool result that later steps can reuse.",
+        ))
+    return steps
+
+
 def _step_needs_tool(step: PlanStep, tools_by_name: Dict[str, Dict[str, Any]]) -> bool:
     return any(t in tools_by_name for t in step.required_tools)
 
@@ -1185,6 +1300,38 @@ def _select_tool_for_step(state: WorkflowState, step: PlanStep, tools_by_name: D
     if any(k in text for k in ["python", "code", "calculate", "compute", "execute"]) and "run_python" in tools_by_name:
         return tools_by_name["run_python"]
     return None
+
+
+def _model_tools_for_step(
+    step: PlanStep,
+    model_tools: List[Any],
+    tools_by_name: Dict[str, Dict[str, Any]],
+    has_prior_evidence: bool,
+) -> List[Any]:
+    """Expose only the tools a step is authorized to call.
+
+    Plan validation checks required_tools against the namespace-aware index, but
+    a model tool loop still sees every discovered tool unless it is narrowed
+    here. Without this boundary, a dependent step can silently repeat an
+    earlier server's tool instead of calling the required tool on the next
+    server. Steps with no required tools are reasoning steps: they may use the
+    full tool set only on the first step, and never after prior tool evidence.
+    """
+    if not model_tools:
+        return []
+    if step.required_tools:
+        allowed: set[str] = set()
+        for name in step.required_tools:
+            entry = tools_by_name.get(name)
+            if entry:
+                allowed.add(str(entry.get("model_name") or entry.get("name") or name))
+        return [
+            tool for tool in model_tools
+            if getattr(tool, "name", "") in allowed
+        ]
+    if has_prior_evidence:
+        return []
+    return list(model_tools)
 
 
 def _build_tool_arguments(step: PlanStep, tool: Dict[str, Any], state: WorkflowState) -> Dict[str, Any]:
@@ -1250,9 +1397,98 @@ async def node_select_next(raw: Dict[str, Any]) -> Dict[str, Any]:
     return state_to_checkpoint(state)
 
 
+def _exact_scalar_values(value: Any, limit: int = 8) -> List[Tuple[str, str]]:
+    """Extract literal scalar values from a bounded JSON tool result."""
+    text = _record_result_text(value)
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    found: List[Tuple[str, str]] = []
+
+    def add_scalar(label: str, item: str) -> None:
+        stripped = item.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                nested = json.loads(stripped)
+            except (TypeError, ValueError):
+                nested = None
+            if isinstance(nested, (dict, list)):
+                visit(nested, f"{label}.")
+                return
+        found.append((label, item))
+
+    def visit(node: Any, prefix: str = "") -> None:
+        if len(found) >= limit:
+            return
+        if isinstance(node, dict):
+            for key, item in node.items():
+                label = f"{prefix}{key}"
+                if isinstance(item, str) and item:
+                    add_scalar(label, item)
+                elif isinstance(item, (dict, list)):
+                    visit(item, f"{label}.")
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                if isinstance(item, str) and item:
+                    add_scalar(f"{prefix}[{index}]", item)
+                elif isinstance(item, (dict, list)):
+                    visit(item, f"{prefix}[{index}].")
+
+    visit(parsed)
+    return found
+
+
+def _prior_tool_evidence(state: WorkflowState, limit: int = 6000) -> str:
+    """Bounded, server-attributed evidence carried into the next model step."""
+    lines: List[str] = []
+    for output in state.tool_outputs[-8:]:
+        server_id = str(output.get("server_id") or "unknown")
+        tool_name = str(output.get("tool_name") or "unknown")
+        status = str(output.get("status") or "unknown")
+        evidence = _record_result_text(output.get("result"))
+        if not evidence:
+            evidence = str(output.get("error") or "no result")
+        lines.append(f"- [{status}] {server_id}.{tool_name}: {evidence[:2000]}")
+        scalars = _exact_scalar_values(output.get("result"))
+        if scalars:
+            literal = ", ".join(f"{key}={value[:300]}" for key, value in scalars[:4])
+            lines.append(f"  Exact values to reuse verbatim: {literal}")
+    return "\n".join(lines)[:limit]
+
+
 async def _invoke_model_for_step(state: WorkflowState, step: PlanStep, manager: Optional[MCPManager], tools: List[Any]) -> Dict[str, Any]:
     conversation_messages = state.persistent_state.get("conversation_messages") or []
     system_prompt = (state.runtime_context.get("system_prompt") or "")
+    step_prompt = (
+        f"Objective: {state.objective}\n"
+        f"Current step: {step.description}\n"
+        f"Expected outcome: {step.expected_outcome}\n"
+        "Use only the tools allowed for this step. Return a factual result based on actual tool outputs."
+    )
+    allowed_names = [
+        str(getattr(tool, "name", ""))
+        for tool in tools
+        if str(getattr(tool, "name", ""))
+    ]
+    if allowed_names:
+        step_prompt += f"\nAllowed tools for this step: {', '.join(allowed_names)}"
+    prior_evidence = _prior_tool_evidence(state)
+    if prior_evidence:
+        step_prompt += (
+            "\nVerified tool results from earlier steps. Copy values from 'Exact values to reuse verbatim' "
+            "literally when a dependent call needs them; never substitute JSON punctuation or invented results:\n"
+            f"{prior_evidence}"
+        )
+        unique_values: List[str] = []
+        for output in state.tool_outputs[-8:]:
+            for _, value in _exact_scalar_values(output.get("result")):
+                if value not in unique_values:
+                    unique_values.append(value)
+        if len(unique_values) == 1:
+            step_prompt += f"\nUse this exact value verbatim for the current tool call: {unique_values[0]}"
 
     def _on_delta(text: str) -> None:
         if not text:
@@ -1278,7 +1514,7 @@ async def _invoke_model_for_step(state: WorkflowState, step: PlanStep, manager: 
                 raise ProviderError("tool_call_limit", f"Exceeded maximum tool calls per task ({MAX_TOOL_CALLS_PER_TASK})")
             out = await _await_with_cancellation(
                 invoke_with_tools(
-                    f"Objective: {state.objective}\nCurrent step: {step.description}\nExpected outcome: {step.expected_outcome}\nUse available tools as needed. Return a factual result based on actual tool outputs.",
+                    step_prompt,
                     tools,
                     system_prompt=system_prompt,
                     messages=conversation_messages,
@@ -1295,7 +1531,7 @@ async def _invoke_model_for_step(state: WorkflowState, step: PlanStep, manager: 
         out = await _await_with_cancellation(
             asyncio.to_thread(
                 invoke_provider,
-                f"Objective: {state.objective}\nCurrent step: {step.description}\nExpected outcome: {step.expected_outcome}",
+                step_prompt,
                 None,
                 system_prompt,
                 conversation_messages,
@@ -2469,8 +2705,15 @@ async def node_execute_step(raw: Dict[str, Any]) -> Dict[str, Any]:
                 _persist_task_state(state)
                 return state_to_checkpoint(state)
         elif use_model_tool_loop:
-            model_tools = manager.langchain_tools()
-            if not model_tools:
+            model_tools = _model_tools_for_step(
+                step,
+                manager.langchain_tools(),
+                tools_by_name,
+                bool(_prior_tool_evidence(state)),
+            )
+            if not model_tools and step.required_tools:
+                raise ProviderError("mcp_tool_unavailable", "A tool required by the current step is not available")
+            if not model_tools and not _prior_tool_evidence(state):
                 raise ProviderError("mcp_connect_failed", "No MCP tools were available for the configured provider")
             out = await _invoke_model_for_step(state, step, manager, model_tools)
             state.persistent_state["last_action_output"] = out

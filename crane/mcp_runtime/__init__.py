@@ -159,6 +159,37 @@ def action_fingerprint(task_id: Optional[str], server_id: str, tool_name: str, a
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _model_tool_prefix(server_id: str, server_ids: Sequence[str]) -> str:
+    """Return a stable, collision-safe prefix for model-visible MCP tools."""
+    sanitized = re.sub(r"[^A-Za-z0-9_]", "_", server_id) or "server"
+    duplicate = sum(
+        1 for item in server_ids
+        if (re.sub(r"[^A-Za-z0-9_]", "_", item) or "server") == sanitized
+    ) > 1
+    nested = any(
+        item != server_id
+        and re.sub(r"[^A-Za-z0-9_]", "_", item).startswith(f"{sanitized}_")
+        for item in server_ids
+    )
+    if duplicate or nested:
+        digest = hashlib.sha256(server_id.encode("utf-8")).hexdigest()[:8]
+        return f"{sanitized}_{digest}"
+    return sanitized
+
+
+def model_tool_name(server_id: str, tool_name: str, server_tools: Sequence[Tuple[str, str]]) -> str:
+    """Return the exact LangChain tool name for one discovered MCP tool.
+
+    ``server_tools`` contains every ``(server_id, raw_tool_name)`` pair visible
+    to the current task. The suffix keeps tools from distinct servers distinct
+    even when server IDs sanitize to the same prefix or one prefix contains
+    another.
+    """
+    server_ids = sorted({str(item[0]) for item in server_tools if str(item[0])})
+    prefix = _model_tool_prefix(str(server_id), server_ids)
+    return f"{prefix}_{tool_name}"
+
+
 def _is_loopback_host(host: str) -> bool:
     if host.lower() == "localhost":
         return True
@@ -388,11 +419,22 @@ class _ManagedServer:
         self.tools: Dict[str, MCPToolRecord] = {}
         self.connected = False
         self.last_error: Optional[str] = None
+        # ClientSession owns an anyio task group. Entering and exiting it in a
+        # shared task can cancel unrelated sessions, so each server owns a
+        # dedicated lifecycle task.
+        self.worker_task: Optional[asyncio.Task[None]] = None
+        self.stop_event: Optional[asyncio.Event] = None
+        self.ready_event: Optional[asyncio.Event] = None
+        self.startup_error: Optional[BaseException] = None
 
     def clear(self) -> None:
         self.session = None
         self.stack = None
         self.connected = False
+        self.worker_task = None
+        self.stop_event = None
+        self.ready_event = None
+        self.startup_error = None
 
 
 def classify_tool(tool: MCPTool) -> str:
@@ -568,8 +610,65 @@ class MCPManager:
             if managed is None:
                 managed = _ManagedServer(config)
                 self._servers[config.server_id] = managed
+            else:
+                managed.config = config
+            await self._start_connection_locked(managed)
+            try:
+                managed.tools = await self._discover_locked(managed)
+            except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalized at the boundary
+                await self._disconnect_locked(managed)
+                managed.last_error = redact(str(exc))
+                raise self._normalize_error(exc, "mcp_connect_failed") from exc
+            self._emit("mcp_server_discovery", {
+                "server_id": config.server_id,
+                "transport": config.transport,
+                "tool_count": len(managed.tools),
+            })
+            return list(managed.tools.values())
+
+    async def disconnect(self, server_id: str) -> None:
+        async with self._lock:
+            managed = self._servers.get(server_id)
+            if managed is not None:
+                await self._disconnect_locked(managed)
+
+    async def _start_connection_locked(self, managed: _ManagedServer) -> None:
+        """Start a transport/session lifecycle task and wait until it is ready."""
+        await self._disconnect_locked(managed)
+        config = managed.config
+        managed.stop_event = asyncio.Event()
+        managed.ready_event = asyncio.Event()
+        managed.startup_error = None
+        managed.last_error = None
+        managed.worker_task = asyncio.create_task(
+            self._session_worker(managed),
+            name=f"crane-mcp-{config.server_id}",
+        )
+        assert managed.ready_event is not None
+        try:
+            await asyncio.wait_for(
+                managed.ready_event.wait(),
+                timeout=config.connect_timeout_seconds,
+            )
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalized at the boundary
             await self._disconnect_locked(managed)
-            stack = contextlib.AsyncExitStack()
+            managed.last_error = redact(str(exc))
+            raise self._normalize_error(exc, "mcp_connect_failed") from exc
+        if managed.startup_error is not None:
+            exc = managed.startup_error
+            await self._disconnect_locked(managed)
+            managed.last_error = redact(str(exc))
+            raise self._normalize_error(exc, "mcp_connect_failed") from exc
+
+    async def _session_worker(self, managed: _ManagedServer) -> None:
+        """Own one server's transport and ClientSession cancel scope."""
+        config = managed.config
+        stop_event = managed.stop_event
+        ready_event = managed.ready_event
+        if stop_event is None or ready_event is None:
+            return
+        stack = contextlib.AsyncExitStack()
+        try:
             try:
                 if config.transport == TRANSPORT_STDIO:
                     params = StdioServerParameters(
@@ -588,39 +687,59 @@ class MCPManager:
                     read_timeout_seconds=timedelta(seconds=config.connect_timeout_seconds),
                 ))
                 await session.initialize()
-                managed.stack = stack
                 managed.session = session
-                managed.config = config
+                managed.stack = stack
                 managed.connected = True
+                managed.startup_error = None
                 managed.last_error = None
-                managed.tools = await self._discover_locked(managed)
-                self._emit("mcp_server_discovery", {
-                    "server_id": config.server_id,
-                    "transport": config.transport,
-                    "tool_count": len(managed.tools),
-                })
-                return list(managed.tools.values())
-            except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - normalized at the boundary
-                with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await stack.aclose()
-                managed.clear()
-                managed.last_error = redact(str(exc))
-                raise self._normalize_error(exc, "mcp_connect_failed") from exc
+            except BaseException as exc:  # normalized by _start_connection_locked
+                managed.startup_error = exc
+                managed.connected = False
+            finally:
+                ready_event.set()
 
-    async def disconnect(self, server_id: str) -> None:
-        async with self._lock:
-            managed = self._servers.get(server_id)
-            if managed is not None:
-                await self._disconnect_locked(managed)
+            if managed.startup_error is None:
+                try:
+                    await stop_event.wait()
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            managed.connected = False
+            managed.session = None
+            managed.stack = None
+            with contextlib.suppress(BaseException):
+                await stack.aclose()
+
+    async def _stop_worker_locked(self, managed: _ManagedServer) -> None:
+        task = managed.worker_task
+        stop_event = managed.stop_event
+        if stop_event is not None:
+            stop_event.set()
+        if task is None or task is asyncio.current_task():
+            return
+        if not task.done():
+            try:
+                await asyncio.wait_for(
+                    task,
+                    timeout=managed.config.connect_timeout_seconds,
+                )
+            except (Exception, asyncio.CancelledError):
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        else:
+            with contextlib.suppress(BaseException):
+                task.result()
 
     async def _disconnect_locked(self, managed: _ManagedServer) -> None:
         managed.connected = False
-        stack, session = managed.stack, managed.session
-        managed.clear()
-        if stack is not None:
+        stack = managed.stack
+        await self._stop_worker_locked(managed)
+        if stack is not None and managed.worker_task is None:
+            # Legacy path for injected/fake sessions without a lifecycle task.
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await stack.aclose()
-        del session
+        managed.clear()
 
     async def discover(self, server_id: str) -> List[MCPToolRecord]:
         async with self._lock:
@@ -637,34 +756,7 @@ class MCPManager:
             return list(managed.tools.values())
 
     async def _connect_locked(self, managed: _ManagedServer) -> None:
-        config = managed.config
-        stack = contextlib.AsyncExitStack()
-        try:
-            if config.transport == TRANSPORT_STDIO:
-                params = StdioServerParameters(
-                    command=config.command,
-                    args=list(config.args),
-                    env={**_base_stdio_env(), **config.env},
-                )
-                read, write = await stack.enter_async_context(stdio_client(params))
-            else:
-                read, write, _ = await stack.enter_async_context(streamable_http_client(config.url))
-            session = await stack.enter_async_context(ClientSession(
-                read,
-                write,
-                read_timeout_seconds=timedelta(seconds=config.connect_timeout_seconds),
-            ))
-            await session.initialize()
-        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await stack.aclose()
-            managed.clear()
-            managed.last_error = redact(str(exc))
-            raise self._normalize_error(exc, "mcp_connect_failed") from exc
-        managed.stack = stack
-        managed.session = session
-        managed.connected = True
-        managed.last_error = None
+        await self._start_connection_locked(managed)
 
     async def _discover_locked(self, managed: _ManagedServer) -> Dict[str, MCPToolRecord]:
         if managed.session is None:
@@ -705,6 +797,8 @@ class MCPManager:
     def _normalize_error(exc: Exception, default_code: str) -> MCPError:
         if isinstance(exc, MCPError):
             return exc
+        if isinstance(exc, asyncio.TimeoutError):
+            return MCPError("mcp_invocation_timeout", "MCP tool invocation timed out")
         code = getattr(exc, "code", None)
         if isinstance(code, str) and code:
             return MCPError(code, redact(str(exc)))
@@ -802,15 +896,26 @@ class MCPManager:
         from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 
         tools: List[Any] = []
-        for server in self._servers.values():
-            if not server.connected or server.session is None:
-                continue
-            prefix = re.sub(r"[^A-Za-z0-9_]", "_", server.config.server_id)
+        active = [
+            server for server in self._servers.values()
+            if server.connected and server.session is not None
+        ]
+        pairs = [
+            (server.config.server_id, tool.name)
+            for server in active for tool in server.tools.values()
+        ]
+        for server in active:
+            assert server.session is not None
             for tool in server.tools.values():
+                name = model_tool_name(server.config.server_id, tool.name, pairs)
+                # The adapter builds f"{server_name}_{raw_name}"; derive the
+                # server_name that yields the exact collision-safe model name.
+                suffix = f"_{tool.name}"
+                server_name = name[:-len(suffix)] if name.endswith(suffix) else name
                 tools.append(convert_mcp_tool_to_langchain_tool(
                     server.session,
                     tool.tool,
-                    server_name=prefix,
+                    server_name=server_name,
                     tool_name_prefix=True,
                     tool_interceptors=[_PolicyInterceptor(self, server)],
                     handle_tool_errors=False,
@@ -858,5 +963,5 @@ __all__ = [
     "POLICY_ALLOWED", "POLICY_APPROVAL_REQUIRED", "POLICY_BLOCKED",
     "TRANSPORT_STDIO", "TRANSPORT_STREAMABLE_HTTP",
     "action_fingerprint", "canonical_json", "classify_tool", "configure_manager",
-    "connect_all", "mcp_manager", "redact", "shutdown_all",
+    "connect_all", "mcp_manager", "model_tool_name", "redact", "shutdown_all",
 ]
