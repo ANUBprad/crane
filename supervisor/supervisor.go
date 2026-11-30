@@ -459,6 +459,44 @@ func (s *Supervisor) recordMCPApprovalRequest(taskID string, result *python_prot
 	}
 }
 
+func (s *Supervisor) scrubCheckpointGrant(taskID, fingerprint string) {
+	if fingerprint == "" {
+		return
+	}
+	checkpoint, hasCheckpoint := s.store.GetLatestTaskState(taskID)
+	if !hasCheckpoint || !json.Valid(checkpoint) {
+		return
+	}
+	var ckpt map[string]any
+	if err := json.Unmarshal(checkpoint, &ckpt); err != nil {
+		return
+	}
+	raw, ok := ckpt["granted_approvals"].([]any)
+	if !ok {
+		return
+	}
+	filtered := make([]string, 0, len(raw))
+	changed := false
+	for _, item := range raw {
+		value, ok := item.(string)
+		if !ok {
+			continue
+		}
+		if value == fingerprint {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, value)
+	}
+	if !changed {
+		return
+	}
+	ckpt["granted_approvals"] = filtered
+	if data, err := json.Marshal(ckpt); err == nil {
+		_ = s.store.SaveTaskState(taskID, data)
+	}
+}
+
 func (s *Supervisor) consumeGrantForToolResult(taskID string, result *python_protocol.ToolResult) {
 	if result.Status == "blocked" || result.PolicyDecision == "allowed" {
 		return
@@ -470,6 +508,7 @@ func (s *Supervisor) consumeGrantForToolResult(taskID string, result *python_pro
 	if err := s.store.ConsumeGrantedApproval(taskID, fingerprint); err != nil {
 		s.emitEvent(taskID, "mcp_approval_consume_error", map[string]any{"code": "approval_grant_not_consumed"})
 	}
+	s.scrubCheckpointGrant(taskID, fingerprint)
 }
 
 // decideMCPApproval links a task-level decision to the exact MCP request it
@@ -1205,6 +1244,7 @@ func (s *Supervisor) finalize(id, status, result, taskError string, checkpoint [
 	if err == nil {
 		for _, fingerprint := range grants {
 			_ = s.store.ConsumeGrantedApproval(id, fingerprint)
+			s.scrubCheckpointGrant(id, fingerprint)
 		}
 	}
 	if text := s.finalAssistantText(id, result); strings.TrimSpace(text) != "" {

@@ -461,24 +461,56 @@ def _merge_tool_call_records(
         seen.add(invocation_id)
 
 
+def _mcp_invocation_scope(state: WorkflowState, invocation: Dict[str, Any]) -> str:
+    server_id = str(invocation.get("server_id") or "")
+    tool_name = str(invocation.get("tool_name") or "")
+    arguments = invocation.get("arguments") if isinstance(invocation.get("arguments"), dict) else {}
+    if not server_id or not tool_name:
+        return ""
+    return action_fingerprint(state.task_id, server_id, tool_name, arguments)
+
+
 def _record_pending_mcp_approval(
     state: WorkflowState,
     step: PlanStep,
     manager: Optional[MCPManager],
 ) -> None:
-    """Persist the exact MCP action that policy blocked for explicit approval."""
+    """Persist the exact MCP action that policy blocked for explicit approval.
+
+    A blocked invocation is ignored when the same exact scope has already been
+    granted or when a later non-blocked attempt for that scope exists. This
+    prevents a historical blocked record from re-opening an approval loop after
+    the approved action has already been executed.
+    """
     invocations = manager.invocations() if manager is not None else []
-    for invocation in reversed(invocations):
+    granted = set(state.granted_approvals or [])
+    for idx in range(len(invocations) - 1, -1, -1):
+        invocation = invocations[idx]
         if str(invocation.get("status") or "").lower() != "blocked":
             continue
         policy = str(invocation.get("policy_decision") or "")
         error = str(invocation.get("error") or "").lower()
         if policy != "approval_required" and "approval" not in error:
             continue
+        scope = _mcp_invocation_scope(state, invocation)
+        if not scope:
+            continue
+        later_nonblocked = any(
+            _mcp_invocation_scope(state, later) == scope
+            and str(later.get("status") or "").lower() != "blocked"
+            for later in invocations[idx + 1:]
+        )
+        if later_nonblocked:
+            if scope in granted:
+                state.granted_approvals = [g for g in (state.granted_approvals or []) if g != scope]
+                granted.discard(scope)
+            continue
+        if scope in granted:
+            # A grant is outstanding but not yet executed; do not re-open approval.
+            continue
         server_id = str(invocation.get("server_id") or "")
         tool_name = str(invocation.get("tool_name") or "")
         arguments = invocation.get("arguments") if isinstance(invocation.get("arguments"), dict) else {}
-        scope = action_fingerprint(state.task_id, server_id, tool_name, arguments)
         _set_pending_approval(
             state,
             scope,
@@ -2499,10 +2531,26 @@ def _evaluation_from_output(state: WorkflowState, step: PlanStep, output: Any) -
         if exec_mode == "deterministic_local" and _step_needs_tool(step, _tool_index(_get_manager(state.task_id))):
             return EvaluationResult(step.step_id, EvaluationOutcome.FAILED.value, "Deterministic local mode cannot autonomously execute MCP tools", [model_output or "local mode"], "fail")
         current_outputs = [item for item in state.tool_outputs if item.get("step_id") == step.step_id]
-        failed_outputs = [
-            item for item in current_outputs
-            if str(item.get("status") or "").lower() in {"failed", "error", "blocked"}
-        ]
+        granted = set(state.granted_approvals or [])
+        failed_outputs = []
+        for idx, item in enumerate(current_outputs):
+            status = str(item.get("status") or "").lower()
+            if status not in {"failed", "error", "blocked"}:
+                continue
+            if status == "blocked":
+                scope = _mcp_invocation_scope(state, item)
+                if scope and any(
+                    _mcp_invocation_scope(state, later) == scope
+                    and str(later.get("status") or "").lower() != "blocked"
+                    for later in current_outputs[idx + 1:]
+                ):
+                    # The exact action was approved and retried; the historical
+                    # blocked record must not re-open the approval loop.
+                    continue
+                if scope and scope in granted:
+                    # Approved but not yet executed; do not re-request approval.
+                    continue
+            failed_outputs.append(item)
         if failed_outputs:
             approval_outputs = [item for item in failed_outputs if str(item.get("status") or "").lower() == "blocked"]
             if approval_outputs:
@@ -2564,6 +2612,22 @@ async def node_observe_evaluate(raw: Dict[str, Any]) -> Dict[str, Any]:
     output = state.persistent_state.get("last_action_output")
     # Compatibility: capture provider-observed tool calls not already persisted as MCP records.
     _merge_tool_call_records(state, step.step_id, output, _get_manager(state.task_id))
+    # A one-shot MCP grant that has already produced a non-blocked attempt is
+    # no longer reusable. Scrub it so stale checkpoint state cannot suppress a
+    # future legitimate approval for the same exact action.
+    if state.granted_approvals:
+        satisfied: set[str] = set()
+        for idx, item in enumerate(state.tool_outputs):
+            if str(item.get("status") or "").lower() == "blocked":
+                continue
+            scope = _mcp_invocation_scope(state, item)
+            if scope and scope in state.granted_approvals:
+                satisfied.add(scope)
+        if satisfied:
+            state.granted_approvals = [g for g in state.granted_approvals if g not in satisfied]
+            gen_grants = state.generation.get("approvals_granted")
+            if isinstance(gen_grants, list):
+                state.generation["approvals_granted"] = [g for g in gen_grants if g not in satisfied]
 
     evaluation = _evaluation_from_output(state, step, output)
     state.evaluation_results.append(evaluation)
@@ -2604,8 +2668,14 @@ async def node_recover(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     outcome = evaluation.outcome
     if outcome == EvaluationOutcome.NEEDS_APPROVAL.value:
-        step.status = "waiting_approval"
-        _mark_terminal(state, ExecutionStatus.WAITING_FOR_APPROVAL, "Waiting for approval", "Approval required before continuing")
+        has_pending = bool(state.generation.get("pending_approval"))
+        has_grant = bool(state.granted_approvals)
+        if not has_pending and not has_grant:
+            step.status = "failed"
+            _mark_terminal(state, ExecutionStatus.FAILED, "Approval required but no pending scope was recorded", evaluation.summary or "Approval state inconsistent")
+        else:
+            step.status = "waiting_approval"
+            _mark_terminal(state, ExecutionStatus.WAITING_FOR_APPROVAL, "Waiting for approval", "Approval required before continuing")
         _event(state.task_id, "waiting_approval", {"step_id": step.step_id})
         _persist_task_state(state)
         return state_to_checkpoint(state)
@@ -2716,7 +2786,14 @@ async def node_verify(raw: Dict[str, Any]) -> Dict[str, Any]:
     waiting_input = [s for s in state.plan if s.status == "waiting_input"]
 
     if state.execution_status == ExecutionStatus.WAITING_FOR_APPROVAL.value or waiting_approval:
-        _mark_terminal(state, ExecutionStatus.WAITING_FOR_APPROVAL, "Waiting for approval", state.failure_reason or "Approval required before continuing")
+        has_pending = bool(state.generation.get("pending_approval"))
+        has_grant = bool(state.granted_approvals)
+        if not has_pending and not has_grant:
+            for s in waiting_approval:
+                s.status = "failed"
+            _mark_terminal(state, ExecutionStatus.FAILED, "Approval required but no pending scope was recorded", state.failure_reason or "Approval state inconsistent")
+        else:
+            _mark_terminal(state, ExecutionStatus.WAITING_FOR_APPROVAL, "Waiting for approval", state.failure_reason or "Approval required before continuing")
     elif state.execution_status == ExecutionStatus.WAITING_FOR_USER_INPUT.value or waiting_input:
         _mark_terminal(state, ExecutionStatus.WAITING_FOR_USER_INPUT, "Waiting for user input", state.failure_reason or "Additional user input is required")
     elif state.cancelled:

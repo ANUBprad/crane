@@ -208,11 +208,15 @@ class MCPWorkflowTest(unittest.TestCase):
 
 
 class _InvocationManager:
-    def __init__(self, invocations: list) -> None:
+    def __init__(self, invocations: list, tools: list | None = None) -> None:
         self._invocations = invocations
+        self._tools = tools or []
 
     def invocations(self) -> list:
         return self._invocations
+
+    def tools(self) -> list:
+        return self._tools
 
 
 class ToolEvidenceTests(unittest.TestCase):
@@ -331,6 +335,220 @@ class ToolEvidenceTests(unittest.TestCase):
 
         self.assertEqual(blocked_state.tool_calls[0].status, "blocked")
         self.assertEqual(blocked_evaluation.outcome, "needs_approval")
+
+
+class ApprovalStateConsistencyTests(unittest.TestCase):
+    @staticmethod
+    def _state_with_step(task_id: str = "approval-consistency") -> tuple[WorkflowState, PlanStep]:
+        step = PlanStep(
+            step_id="search",
+            description="Search for information.",
+            expected_outcome="Search results returned.",
+            required_tools=["web_search"],
+        )
+        state = WorkflowState(task_id=task_id, user_input="search", objective="search")
+        state.plan = [step]
+        state.current_step_id = step.step_id
+        return state, step
+
+    @staticmethod
+    def _blocked_invocation(task_id: str, args: Dict[str, Any], invocation_id: str = "inv-blocked") -> Dict[str, Any]:
+        return {
+            "invocation_id": invocation_id,
+            "server_id": "crane-builtin",
+            "tool_name": "web_search",
+            "arguments": dict(args),
+            "status": "blocked",
+            "policy_decision": "approval_required",
+            "error": "This tool requires explicit approval for this exact action",
+        }
+
+    @staticmethod
+    def _succeeded_invocation(task_id: str, args: Dict[str, Any], invocation_id: str = "inv-ok") -> Dict[str, Any]:
+        return {
+            "invocation_id": invocation_id,
+            "server_id": "crane-builtin",
+            "tool_name": "web_search",
+            "arguments": dict(args),
+            "status": "succeeded",
+            "result": {"text": '{"query":"q","results":[{"title":"Python docs","url":"https://docs.python.org"}],"count":1}', "structured": None},
+            "error": None,
+            "duration_ms": 10,
+        }
+
+    def test_stale_blocked_record_does_not_retrigger_approval_after_success(self) -> None:
+        """Regression: blocked->approved->success must not be re-evaluated as needs_approval."""
+        state, step = self._state_with_step()
+        args = {"query": "official Python asyncio subprocess documentation", "max_results": 10}
+        scope = action_fingerprint(state.task_id, "crane-builtin", "web_search", args)
+        # Historical blocked record, then approved successful execution.
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "blocked", "error": "This tool requires explicit approval for this exact action"},
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "succeeded", "result": {"text": '{"results":[{"url":"https://docs.python.org"}]}'}},
+        ]
+        state.granted_approvals = [scope]
+        state.generation["approvals_granted"] = [scope]
+        output = {"execution_mode": "langchain_ollama_mcp", "model_output": "Found docs.", "tool_calls": []}
+
+        evaluation = workflow_engine._evaluation_from_output(state, step, output)
+        self.assertNotEqual(evaluation.outcome, "needs_approval")
+        self.assertIn(evaluation.outcome, {"completed", "partially_completed"})
+
+        # Record-pending must also not re-open approval for the satisfied scope.
+        manager = _InvocationManager([
+            self._blocked_invocation(state.task_id, args, "inv-blocked"),
+            self._succeeded_invocation(state.task_id, args, "inv-ok"),
+        ])
+        with mock.patch.object(workflow_engine, "_event"):
+            workflow_engine._record_pending_mcp_approval(state, step, manager)
+        self.assertIsNone(state.generation.get("pending_approval"))
+
+    def test_observe_evaluate_scrubs_satisfied_grant_and_completes(self) -> None:
+        state, step = self._state_with_step("approval-scrub")
+        args = {"query": "python docs", "max_results": 5}
+        scope = action_fingerprint(state.task_id, "crane-builtin", "web_search", args)
+        state.granted_approvals = [scope]
+        state.generation["approvals_granted"] = [scope]
+        # Simulate state after execute: blocked then succeeded in tool_outputs
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "blocked", "error": "approval required"},
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "succeeded", "result": {"text": '{"results":[{"url":"https://docs.python.org"}]}'}},
+        ]
+        state.tool_calls = [
+            workflow_engine.ToolCallRecord(
+                invocation_id="inv-blocked", step_id=step.step_id, server_id="crane-builtin",
+                tool_name="web_search", arguments=dict(args), status="blocked", error="approval required",
+            ),
+            workflow_engine.ToolCallRecord(
+                invocation_id="inv-ok", step_id=step.step_id, server_id="crane-builtin",
+                tool_name="web_search", arguments=dict(args), status="succeeded",
+                result={"text": '{"results":[{"url":"https://docs.python.org"}]}'},
+            ),
+        ]
+        state.persistent_state["last_action_output"] = {
+            "execution_mode": "langchain_ollama_mcp",
+            "model_output": "Found results.",
+            "tool_calls": [],
+        }
+
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"), \
+             mock.patch.object(workflow_engine, "_get_manager", return_value=_InvocationManager([])):
+            checkpoint = asyncio.run(workflow_engine.node_observe_evaluate(workflow_engine.state_to_checkpoint(state)))
+
+        self.assertNotIn(scope, checkpoint.get("granted_approvals") or [])
+        gen = checkpoint.get("generation") or {}
+        self.assertNotIn(scope, gen.get("approvals_granted") or [])
+        self.assertIsNone(gen.get("pending_approval"))
+        evals = checkpoint.get("evaluation_results") or []
+        self.assertTrue(evals)
+        self.assertNotEqual(evals[-1].get("outcome"), "needs_approval")
+
+    def test_blocked_then_failed_same_scope_does_not_re_request_approval(self) -> None:
+        """Blocked->approved->failed: failure must be reported, not re-approval."""
+        state, step = self._state_with_step("approval-failed-exec")
+        args = {"query": "q"}
+        scope = action_fingerprint(state.task_id, "crane-builtin", "web_search", args)
+        state.granted_approvals = [scope]
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "blocked", "error": "approval required"},
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "failed", "error": "connection refused"},
+        ]
+        output = {"execution_mode": "langchain_ollama_mcp", "model_output": "", "tool_calls": []}
+        evaluation = workflow_engine._evaluation_from_output(state, step, output)
+        self.assertNotEqual(evaluation.outcome, "needs_approval")
+        self.assertIn(evaluation.outcome, {"failed", "partially_completed"})
+
+    def test_blocked_rejected_stays_needs_approval_without_execution(self) -> None:
+        state, step = self._state_with_step("approval-rejected")
+        args = {"query": "q"}
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args), "status": "blocked", "error": "approval required"},
+        ]
+        output = {"execution_mode": "langchain_ollama_mcp", "model_output": "", "tool_calls": []}
+        evaluation = workflow_engine._evaluation_from_output(state, step, output)
+        self.assertEqual(evaluation.outcome, "needs_approval")
+
+    def test_granted_scope_not_reopened_by_record_pending(self) -> None:
+        state, step = self._state_with_step("approval-granted-pending")
+        args = {"query": "q"}
+        scope = action_fingerprint(state.task_id, "crane-builtin", "web_search", args)
+        state.granted_approvals = [scope]
+        manager = _InvocationManager([self._blocked_invocation(state.task_id, args)])
+        with mock.patch.object(workflow_engine, "_event"):
+            workflow_engine._record_pending_mcp_approval(state, step, manager)
+        self.assertIsNone(state.generation.get("pending_approval"))
+        self.assertIn(scope, state.granted_approvals)
+
+    def test_multiple_independent_scopes_only_satisfied_one_scrubbed(self) -> None:
+        state, step = self._state_with_step("approval-multi")
+        args_a = {"query": "a"}
+        args_b = {"query": "b"}
+        scope_a = action_fingerprint(state.task_id, "crane-builtin", "web_search", args_a)
+        scope_b = action_fingerprint(state.task_id, "crane-builtin", "web_search", args_b)
+        state.granted_approvals = [scope_a, scope_b]
+        state.generation["approvals_granted"] = [scope_a, scope_b]
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args_a), "status": "succeeded", "result": {"text": "ok"}},
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": dict(args_b), "status": "blocked", "error": "approval required"},
+        ]
+        # observe_evaluate scrubs satisfied grants
+        state.persistent_state["last_action_output"] = {
+            "execution_mode": "langchain_ollama_mcp", "model_output": "", "tool_calls": [],
+        }
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"), \
+             mock.patch.object(workflow_engine, "_get_manager", return_value=_InvocationManager([])):
+            checkpoint = asyncio.run(workflow_engine.node_observe_evaluate(workflow_engine.state_to_checkpoint(state)))
+        grants = checkpoint.get("granted_approvals") or []
+        self.assertNotIn(scope_a, grants)
+        self.assertIn(scope_b, grants)
+
+    def test_verify_fails_when_waiting_approval_has_no_pending_or_grant(self) -> None:
+        state, step = self._state_with_step("approval-inconsistent")
+        step.status = "waiting_approval"
+        state.execution_status = workflow_engine.ExecutionStatus.WAITING_FOR_APPROVAL.value
+        state.failure_reason = "Approval required before continuing"
+        state.granted_approvals = []
+        state.generation.pop("pending_approval", None)
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"):
+            checkpoint = asyncio.run(workflow_engine.node_verify(workflow_engine.state_to_checkpoint(state)))
+        self.assertEqual(checkpoint.get("state"), "failed")
+        self.assertEqual(checkpoint.get("execution_status"), "failed")
+
+    def test_terminal_state_after_approved_execution_is_not_waiting(self) -> None:
+        """Approved execution succeeded - verify must not terminalize as waiting_for_approval."""
+        state, step = self._state_with_step("approval-terminal")
+        step.status = "completed"
+        state.state = workflow_engine.TaskState.SUCCEEDED
+        state.execution_status = workflow_engine.ExecutionStatus.FULLY_COMPLETED.value
+        state.granted_approvals = []
+        state.generation.pop("pending_approval", None)
+        state.tool_outputs = [
+            {"step_id": step.step_id, "server_id": "crane-builtin", "tool_name": "web_search",
+             "arguments": {"query": "q"}, "status": "succeeded", "result": {"text": "ok"}},
+        ]
+        # Add other required plan steps as completed to allow fully_completed
+        for sid in ["retrieve", "execute_code", "verify_and_summarize"]:
+            s = PlanStep(step_id=sid, description=sid, expected_outcome=sid)
+            s.status = "completed"
+            state.plan.append(s)
+        workflow_engine._plan_status_sync(state)
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"):
+            checkpoint = asyncio.run(workflow_engine.node_verify(workflow_engine.state_to_checkpoint(state)))
+        self.assertNotEqual(checkpoint.get("execution_status"), "waiting_for_approval")
+        self.assertIn(checkpoint.get("state"), {"succeeded"})
 
 
 def protocol_json(value: Any) -> str:

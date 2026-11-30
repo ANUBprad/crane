@@ -404,6 +404,133 @@ func TestBlockedMCPActionIsApprovableAndGrantIsConsumedOnce(t *testing.T) {
 	}
 }
 
+func TestMCPApprovalRestartBetweenApprovalAndExecution(t *testing.T) {
+	s, store := newHelperSupervisor(t, "approval-wait")
+	taskID := "mcp-restart-approval"
+	args := map[string]any{"url": "https://example.com/docs"}
+	fingerprint := persistence.ApprovalFingerprint(taskID, "crane-builtin", "fetch_url", args)
+	if _, err := store.CreateTask(taskID, "waiting_approval", "fetch the documented page"); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, _ := json.Marshal(map[string]any{
+		"task_id": taskID, "state": "waiting_for_approval", "execution_status": "waiting_for_approval",
+		"generation": map[string]any{"pending_approval": map[string]any{"scope": fingerprint, "digest": fingerprint, "action": "mcp_tool"}},
+	})
+	if err := store.SaveTaskState(taskID, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	blocked := []byte(`{"version":"0.1.0","type":"tool_result","task_id":"mcp-restart-approval","invocation_id":"inv-blocked-1","server_id":"crane-builtin","server_name":"Built-in","tool_name":"fetch_url","arguments":{"url":"https://example.com/docs"},"result":{},"error":"This tool requires explicit approval for this exact action","policy_decision":"approval_required","duration_ms":3,"status":"blocked"}`)
+	if s.handleProtocolFrame(taskID, &runningTask{id: taskID, done: make(chan struct{})}, blocked) {
+		t.Fatal("blocked frame ended task")
+	}
+	approval, err := store.GetApprovalByFingerprint(fingerprint)
+	if err != nil {
+		t.Fatalf("approval request not created: %v", err)
+	}
+	s.Stop()
+
+	restarted := NewWithStore(store)
+	restarted.pythonRuntimePath = os.Args[0]
+	restarted.pythonArgs = []string{"-test.run=^TestHelperRuntime$"}
+	t.Setenv("CRANE_TEST_RUNTIME_HELPER", "1")
+	t.Setenv("CRANE_TEST_RUNTIME_MODE", "approval-wait")
+	if err := restarted.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Stop()
+	waitForStatus(t, store, taskID, "waiting_approval")
+	if _, err := restarted.ApproveTask(taskID, true, fingerprint); err != nil {
+		t.Fatalf("ApproveTask after restart: %v", err)
+	}
+	waitForStatus(t, store, taskID, "running")
+
+	authorized := []byte(`{"version":"0.1.0","type":"tool_result","task_id":"mcp-restart-approval","invocation_id":"inv-authorized-1","server_id":"crane-builtin","server_name":"Built-in","tool_name":"fetch_url","arguments":{"url":"https://example.com/docs"},"result":{"text":"page body"},"policy_decision":"approval_required","duration_ms":7,"status":"succeeded"}`)
+	if restarted.handleProtocolFrame(taskID, &runningTask{id: taskID, done: make(chan struct{})}, authorized) {
+		t.Fatal("authorized frame ended task")
+	}
+	consumed, err := store.GetApprovalRequest(approval.ID)
+	if err != nil || consumed.Status != "consumed" {
+		t.Fatalf("approval not consumed after restart+execution: %#v, %v", consumed, err)
+	}
+	_, grants, err := restarted.mcpSubmissionContext(taskID)
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("grant still active after consumption: %#v, %v", grants, err)
+	}
+	ckpt, ok := store.GetLatestTaskState(taskID)
+	if !ok {
+		t.Fatal("checkpoint missing")
+	}
+	var state map[string]any
+	if err := json.Unmarshal(ckpt, &state); err == nil {
+		if raw, ok := state["granted_approvals"].([]any); ok {
+			for _, g := range raw {
+				if g == fingerprint {
+					t.Fatalf("consumed grant still in checkpoint: %#v", state["granted_approvals"])
+				}
+			}
+		}
+	}
+	invocations, err := store.ListMCPInvocations(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, inv := range invocations {
+		if inv.TaskID == taskID && inv.ToolName == "fetch_url" && inv.Status == "succeeded" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected exactly 1 succeeded MCP invocation, got %d", count)
+	}
+}
+
+func TestFinalizeScrubsStaleGrantsFromCheckpointAndDB(t *testing.T) {
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "crane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s := NewWithStore(store)
+	taskID := "stale-grant-task"
+	if _, err := store.CreateTask(taskID, "running", "test"); err != nil {
+		t.Fatal(err)
+	}
+	fp := persistence.ApprovalFingerprint(taskID, "srv", "tool", map[string]any{"x": 1})
+	req := persistence.ApprovalRequestRecord{ID: "req-stale", TaskID: taskID, ServerID: "srv", ToolName: "tool", Arguments: json.RawMessage(`{"x":1}`), Fingerprint: fp}
+	if err := store.CreateApprovalRequest(req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DecideApprovalRequest("req-stale", "granted", "local-user"); err != nil {
+		t.Fatal(err)
+	}
+	ckpt, _ := json.Marshal(map[string]any{"task_id": taskID, "state": "running", "granted_approvals": []string{fp}, "generation": map[string]any{}})
+	if err := store.SaveTaskState(taskID, ckpt); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.finalize(taskID, "succeeded", `{"ok":true}`, "", ckpt); err != nil {
+		t.Fatal(err)
+	}
+	consumed, err := store.GetApprovalRequest("req-stale")
+	if err != nil || consumed.Status != "consumed" {
+		t.Fatalf("stale grant not consumed: %#v %v", consumed, err)
+	}
+	latest, ok := store.GetLatestTaskState(taskID)
+	if !ok {
+		t.Fatal("missing checkpoint")
+	}
+	var state map[string]any
+	if err := json.Unmarshal(latest, &state); err != nil {
+		t.Fatal(err)
+	}
+	if raw, ok := state["granted_approvals"].([]any); ok && len(raw) != 0 {
+		t.Fatalf("stale grant remained in checkpoint: %#v", raw)
+	}
+}
+
 // TestVersion verifies the Version() function returns the expected version string.
 func TestVersion(t *testing.T) {
 	ver := Version()
