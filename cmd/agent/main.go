@@ -1984,7 +1984,7 @@ func runTaskStatus(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("status", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	output := flags.String("output", "text", "output mode: text or json")
-	if err := flags.Parse(args); err != nil {
+	if err := flags.Parse(normalizeFlagArgs(args, []string{"output"}, nil)); err != nil {
 		return err
 	}
 	mode, err := parseOutputMode(*output)
@@ -2047,7 +2047,7 @@ func runTaskResult(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("result", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	output := flags.String("output", "text", "output mode: text or json")
-	if err := flags.Parse(args); err != nil {
+	if err := flags.Parse(normalizeFlagArgs(args, []string{"output"}, nil)); err != nil {
 		return err
 	}
 	mode, err := parseOutputMode(*output)

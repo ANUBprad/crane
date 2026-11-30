@@ -140,6 +140,48 @@ func TestStatusAndResultReadPersistedTaskWithoutSupervisor(t *testing.T) {
 	}
 }
 
+func TestStatusAndResultJSONAcceptFlagsAroundTaskID(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", root)
+
+	const privateInput = "private json task body"
+	var setupOut, setupErr bytes.Buffer
+	if err := run([]string{"task", "create", "--id", "json-task", "--input", privateInput}, &setupOut, &setupErr); err != nil {
+		t.Fatalf("task create error = %v; stderr = %q", err, setupErr.String())
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"status trailing flag", []string{"status", "json-task", "--output", "json"}},
+		{"status leading flag", []string{"status", "--output", "json", "json-task"}},
+		{"result trailing flag", []string{"result", "json-task", "--output", "json"}},
+		{"result leading flag", []string{"result", "--output", "json", "json-task"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			if err := run(tc.args, &out, &errOut); err != nil {
+				t.Fatalf("run(%q) error = %v; stderr = %q", tc.args, err, errOut.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+				t.Fatalf("invalid JSON output %q: %v", out.String(), err)
+			}
+			if payload["task_id"] != "json-task" {
+				t.Fatalf("task_id = %v, want json-task", payload["task_id"])
+			}
+			if payload["status"] != "queued" {
+				t.Fatalf("status = %v, want queued", payload["status"])
+			}
+			if strings.Contains(out.String()+errOut.String(), privateInput) {
+				t.Fatal("JSON output exposed task input")
+			}
+		})
+	}
+}
+
 func TestLifecycleCommandsRejectUnsafeDataRemoval(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if err := run([]string{"uninstall", "--remove-data"}, &out, &errOut); err == nil {
