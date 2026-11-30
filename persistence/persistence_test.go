@@ -170,8 +170,8 @@ func TestLegacyV1DatabaseMigratesWithoutLosingTasksEventsApprovalsOrCheckpoints(
 	}
 	defer store.Close()
 	version, err := store.MigrationVersion()
-	if err != nil || version != 5 {
-		t.Fatalf("MigrationVersion() = %d, %v; want 5", version, err)
+	if err != nil || version != 6 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 6", version, err)
 	}
 	record, err := store.GetTaskRecord("legacy-upgrade-task")
 	if err != nil {
@@ -396,8 +396,8 @@ func TestCurrentEventSequenceUniquenessMigrationPreservesLegacyZeros(t *testing.
 	}
 	defer store.Close()
 	version, err := store.MigrationVersion()
-	if err != nil || version != 5 {
-		t.Fatalf("MigrationVersion() = %d, %v; want 5", version, err)
+	if err != nil || version != 6 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 6", version, err)
 	}
 	var indexes int
 	if err := store.db.QueryRow(

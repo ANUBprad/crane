@@ -139,6 +139,7 @@ type MCPServerConfigMessage struct {
 	Args                     []string          `json:"args,omitempty"`
 	Env                      map[string]string `json:"env,omitempty"`
 	URL                      string            `json:"url,omitempty"`
+	AuthTokenEnv             string            `json:"auth_token_env,omitempty"`
 	Enabled                  bool              `json:"enabled"`
 	ConnectTimeoutSeconds    float64           `json:"connect_timeout_seconds,omitempty"`
 	InvocationTimeoutSeconds float64           `json:"invocation_timeout_seconds,omitempty"`

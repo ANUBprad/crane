@@ -51,6 +51,7 @@ type mcpServerRequest struct {
 	Args                     []string          `json:"args,omitempty"`
 	Env                      map[string]string `json:"env,omitempty"`
 	URL                      string            `json:"url,omitempty"`
+	AuthTokenEnv             string            `json:"auth_token_env,omitempty"`
 	Enabled                  *bool             `json:"enabled,omitempty"`
 	ConnectTimeoutSeconds    float64           `json:"connect_timeout_seconds,omitempty"`
 	InvocationTimeoutSeconds float64           `json:"invocation_timeout_seconds,omitempty"`
@@ -175,6 +176,7 @@ func (s *Server) handleMCPServerCreate(w http.ResponseWriter, r *http.Request) {
 		Args:                     request.Args,
 		Env:                      request.Env,
 		URL:                      request.URL,
+		AuthTokenEnv:             request.AuthTokenEnv,
 		Enabled:                  enabled,
 		ConnectTimeoutSeconds:    request.ConnectTimeoutSeconds,
 		InvocationTimeoutSeconds: request.InvocationTimeoutSeconds,

@@ -26,9 +26,10 @@ var (
 	// ErrApprovalExpired prevents an expired approval from being granted.
 	ErrApprovalExpired = errors.New("approval request has expired")
 
-	mcpServerIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	mcpEnvKeyPattern    = regexp.MustCompile(`^CRANE_MCP_[A-Z0-9_]{1,127}$`)
-	mcpSecretKeyPattern = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|PRIVATE)`)
+	mcpServerIDPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	mcpEnvKeyPattern       = regexp.MustCompile(`^CRANE_MCP_[A-Z0-9_]{1,127}$`)
+	mcpAuthTokenEnvPattern = regexp.MustCompile(`^CRANE_MCP_[A-Z0-9_]{1,127}$`)
+	mcpSecretKeyPattern    = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_?KEY|PRIVATE)`)
 	mcpDangerousArg     = regexp.MustCompile(`(?i)^(-c|-m|--eval|--exec|-e|--command)$`)
 	mcpSecretInText     = regexp.MustCompile(`(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]+|(token|secret|password|api[_-]?key|credential)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&}\)]+))`)
 )
@@ -44,6 +45,7 @@ type MCPServerRecord struct {
 	Env                      map[string]string `json:"-"`
 	EnvKeys                  []string          `json:"env_keys,omitempty"`
 	URL                      string            `json:"url,omitempty"`
+	AuthTokenEnv             string            `json:"auth_token_env,omitempty"`
 	Enabled                  bool              `json:"enabled"`
 	ConnectTimeoutSeconds    float64           `json:"connect_timeout_seconds"`
 	InvocationTimeoutSeconds float64           `json:"invocation_timeout_seconds"`
@@ -225,7 +227,13 @@ func ValidateMCPServerRecord(record MCPServerRecord) error {
 		if record.URL != "" {
 			return errors.New("MCP stdio server must not define a URL")
 		}
+		if record.AuthTokenEnv != "" {
+			return errors.New("MCP stdio server must not define HTTP authentication")
+		}
 	case "streamable_http":
+		if record.AuthTokenEnv != "" && !mcpAuthTokenEnvPattern.MatchString(record.AuthTokenEnv) {
+			return errors.New("MCP HTTP token environment variable name is not allowed")
+		}
 		parsed, err := url.Parse(record.URL)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 			return errors.New("MCP HTTP endpoint is invalid")
@@ -261,6 +269,7 @@ func normalizeMCPServer(record MCPServerRecord) MCPServerRecord {
 	if record.InvocationTimeoutSeconds == 0 {
 		record.InvocationTimeoutSeconds = 30
 	}
+	record.AuthTokenEnv = strings.TrimSpace(record.AuthTokenEnv)
 	if record.Status == "" {
 		record.Status = "registered"
 	}
@@ -278,7 +287,7 @@ func scanMCPServer(scanner dbScanner) (MCPServerRecord, error) {
 	var enabled, remote int
 	if err := scanner.Scan(
 		&record.ID, &record.Name, &record.Transport, &record.Command, &argsRaw, &envRaw,
-		&record.URL, &enabled, &record.ConnectTimeoutSeconds, &record.InvocationTimeoutSeconds,
+		&record.URL, &record.AuthTokenEnv, &enabled, &record.ConnectTimeoutSeconds, &record.InvocationTimeoutSeconds,
 		&remote, &record.Status, &record.LastError, &record.CreatedAt, &record.UpdatedAt,
 	); err != nil {
 		return MCPServerRecord{}, err
@@ -311,19 +320,20 @@ func (s *Store) UpsertMCPServer(record MCPServerRecord) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.db.Exec(`
 		INSERT INTO mcp_servers
-			(id, name, transport, command, args, env, url, enabled,
+			(id, name, transport, command, args, env, url, auth_token_env, enabled,
 			 connect_timeout_seconds, invocation_timeout_seconds,
 			 allow_remote_endpoint, status, last_error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name, transport=excluded.transport, command=excluded.command,
-			args=excluded.args, env=excluded.env, url=excluded.url, enabled=excluded.enabled,
+			args=excluded.args, env=excluded.env, url=excluded.url,
+			auth_token_env=excluded.auth_token_env, enabled=excluded.enabled,
 			connect_timeout_seconds=excluded.connect_timeout_seconds,
 			invocation_timeout_seconds=excluded.invocation_timeout_seconds,
 			allow_remote_endpoint=excluded.allow_remote_endpoint,
 			status=excluded.status, last_error=excluded.last_error, updated_at=excluded.updated_at`,
 		record.ID, record.Name, record.Transport, record.Command, string(args), string(env),
-		record.URL, boolToInt(record.Enabled), record.ConnectTimeoutSeconds,
+		record.URL, record.AuthTokenEnv, boolToInt(record.Enabled), record.ConnectTimeoutSeconds,
 		record.InvocationTimeoutSeconds, boolToInt(record.AllowRemoteEndpoint),
 		record.Status, record.LastError, now, now,
 	)
@@ -337,7 +347,7 @@ func (s *Store) UpsertMCPServer(record MCPServerRecord) error {
 // Go-to-Python process boundary. JSON serialization still omits those values.
 func (s *Store) GetMCPServer(id string) (MCPServerRecord, error) {
 	record, err := scanMCPServer(s.db.QueryRow(`
-		SELECT id, name, transport, command, args, env, url, enabled,
+		SELECT id, name, transport, command, args, env, url, auth_token_env, enabled,
 		       connect_timeout_seconds, invocation_timeout_seconds,
 		       allow_remote_endpoint, status, last_error, created_at, updated_at
 		FROM mcp_servers WHERE id = ?`, id))
@@ -353,7 +363,7 @@ func (s *Store) GetMCPServer(id string) (MCPServerRecord, error) {
 // ListMCPServers returns all API-safe server summaries.
 func (s *Store) ListMCPServers() ([]MCPServerRecord, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, transport, command, args, env, url, enabled,
+		SELECT id, name, transport, command, args, env, url, auth_token_env, enabled,
 		       connect_timeout_seconds, invocation_timeout_seconds,
 		       allow_remote_endpoint, status, last_error, created_at, updated_at
 		FROM mcp_servers ORDER BY id`)

@@ -14,8 +14,8 @@ func TestMCPSchemaMigrationAndRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion() error = %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("MigrationVersion() = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("MigrationVersion() = %d, want 6", version)
 	}
 
 	server := MCPServerRecord{
@@ -158,6 +158,44 @@ func TestValidateMCPServerRecordRejectsDangerousConfiguration(t *testing.T) {
 	remote.AllowRemoteEndpoint = true
 	if err := ValidateMCPServerRecord(remote); err != nil {
 		t.Fatalf("explicit remote endpoint rejected: %v", err)
+	}
+	remote.AuthTokenEnv = "PATH"
+	if err := ValidateMCPServerRecord(remote); err == nil {
+		t.Fatal("non-CRANE HTTP token environment name was accepted")
+	}
+	remote.AuthTokenEnv = "CRANE_MCP_HTTP_TOKEN"
+	if err := ValidateMCPServerRecord(remote); err != nil {
+		t.Fatalf("private HTTP token reference rejected: %v", err)
+	}
+}
+
+func TestHTTPAuthTokenReferencePersistsWithoutSecret(t *testing.T) {
+	store := newTestStore(t)
+	server := MCPServerRecord{
+		ID:                       "http-auth",
+		Name:                     "HTTP Auth",
+		Transport:                "streamable_http",
+		URL:                      "http://127.0.0.1:8788/mcp",
+		AuthTokenEnv:             "CRANE_MCP_HTTP_TOKEN",
+		ConnectTimeoutSeconds:    5,
+		InvocationTimeoutSeconds: 20,
+	}
+	if err := store.UpsertMCPServer(server); err != nil {
+		t.Fatalf("UpsertMCPServer() error = %v", err)
+	}
+	stored, err := store.GetMCPServer("http-auth")
+	if err != nil {
+		t.Fatalf("GetMCPServer() error = %v", err)
+	}
+	if stored.AuthTokenEnv != server.AuthTokenEnv {
+		t.Fatalf("AuthTokenEnv = %q, want %q", stored.AuthTokenEnv, server.AuthTokenEnv)
+	}
+	encoded, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), "CRANE_MCP_HTTP_TOKEN") {
+		t.Fatalf("auth token reference missing from private record: %s", encoded)
 	}
 }
 

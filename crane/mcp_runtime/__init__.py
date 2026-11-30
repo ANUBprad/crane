@@ -23,7 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import jsonschema
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+from mcp.shared.exceptions import McpError as SDKMcpError
 from mcp.types import CallToolResult, TextContent, Tool as MCPTool
 
 from crane.python_runtime import protocol
@@ -224,6 +225,7 @@ class MCPServerConfig:
     args: Tuple[str, ...] = ()
     env: Dict[str, str] = field(default_factory=dict)
     url: str = ""
+    auth_token_env: str = ""
     enabled: bool = True
     connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS
     invocation_timeout_seconds: float = DEFAULT_INVOCATION_TIMEOUT_SECONDS
@@ -247,6 +249,7 @@ class MCPServerConfig:
         args_raw = raw.get("args") or []
         env_raw = raw.get("env") or {}
         url = str(raw.get("url") or "").strip()
+        auth_token_env = str(raw.get("auth_token_env") or "").strip()
         allow_remote = raw.get("allow_remote_endpoint") is True
 
         if transport == TRANSPORT_STDIO:
@@ -283,7 +286,17 @@ class MCPServerConfig:
                 if not isinstance(value, str) or len(value) > 1024:
                     raise MCPError("mcp_invalid_configuration", "MCP environment variable value is invalid")
                 env[key] = value
+            if auth_token_env:
+                raise MCPError(
+                    "mcp_invalid_configuration",
+                    "MCP stdio server must not define HTTP authentication",
+                )
         else:
+            if auth_token_env and not ENV_KEY_RE.fullmatch(auth_token_env):
+                raise MCPError(
+                    "mcp_invalid_configuration",
+                    "MCP HTTP token environment variable name is not allowed",
+                )
             if not url:
                 raise MCPError("mcp_invalid_configuration", "MCP HTTP endpoint is required")
             try:
@@ -317,6 +330,7 @@ class MCPServerConfig:
             args=tuple(args),
             env=env,
             url=url,
+            auth_token_env=auth_token_env,
             enabled=raw.get("enabled") is not False,
             connect_timeout_seconds=_parse_timeout(
                 raw.get("connect_timeout_seconds"),
@@ -343,6 +357,7 @@ class MCPServerConfig:
             "args": list(self.args),
             "env": dict(self.env),
             "url": self.url,
+            "auth_token_env": self.auth_token_env,
             "enabled": self.enabled,
             "connect_timeout_seconds": self.connect_timeout_seconds,
             "invocation_timeout_seconds": self.invocation_timeout_seconds,
@@ -355,6 +370,19 @@ class MCPServerConfig:
         data["env"] = {}
         data["environment_keys"] = sorted(self.env)
         return data
+
+
+def _http_auth_headers(config: MCPServerConfig) -> Optional[Dict[str, str]]:
+    """Resolve a bearer token from a private environment variable reference."""
+    if not config.auth_token_env:
+        return None
+    token = os.environ.get(config.auth_token_env, "")
+    if not token or any(ch in token for ch in "\x00\r\n"):
+        raise MCPError(
+            "mcp_authentication_missing",
+            "MCP bearer token environment variable is missing or invalid",
+        )
+    return {"Authorization": f"Bearer {token}"}
 
 
 @dataclass
@@ -678,8 +706,13 @@ class MCPManager:
                     )
                     read, write = await stack.enter_async_context(stdio_client(params))
                 else:
+                    http_client = None
+                    headers = _http_auth_headers(config)
+                    if headers is not None:
+                        http_client = create_mcp_http_client(headers=headers)
+                        await stack.enter_async_context(http_client)
                     read, write, _ = await stack.enter_async_context(
-                        streamable_http_client(config.url)
+                        streamable_http_client(config.url, http_client=http_client)
                     )
                 session = await stack.enter_async_context(ClientSession(
                     read,
@@ -799,6 +832,12 @@ class MCPManager:
             return exc
         if isinstance(exc, asyncio.TimeoutError):
             return MCPError("mcp_invocation_timeout", "MCP tool invocation timed out")
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) in {401, 403}:
+            return MCPError(
+                "mcp_authentication_failed",
+                "MCP endpoint rejected the configured credentials",
+            )
         code = getattr(exc, "code", None)
         if isinstance(code, str) and code:
             return MCPError(code, redact(str(exc)))

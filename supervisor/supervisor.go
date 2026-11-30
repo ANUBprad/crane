@@ -1066,6 +1066,7 @@ func (s *Supervisor) mcpSubmissionContext(taskID string) ([]python_protocol.MCPS
 			Args:                     append([]string{}, record.Args...),
 			Env:                      record.Env,
 			URL:                      record.URL,
+			AuthTokenEnv:             record.AuthTokenEnv,
 			Enabled:                  record.Enabled,
 			ConnectTimeoutSeconds:    record.ConnectTimeoutSeconds,
 			InvocationTimeoutSeconds: record.InvocationTimeoutSeconds,

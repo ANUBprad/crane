@@ -452,6 +452,7 @@ func serverMessage(record persistence.MCPServerRecord) python_protocol.MCPServer
 		Args:                     append([]string{}, record.Args...),
 		Env:                      record.Env,
 		URL:                      record.URL,
+		AuthTokenEnv:             record.AuthTokenEnv,
 		Enabled:                  record.Enabled,
 		ConnectTimeoutSeconds:    record.ConnectTimeoutSeconds,
 		InvocationTimeoutSeconds: record.InvocationTimeoutSeconds,

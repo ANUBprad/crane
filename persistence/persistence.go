@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 	args TEXT NOT NULL DEFAULT '[]',
 	env TEXT NOT NULL DEFAULT '{}',
 	url TEXT NOT NULL DEFAULT '',
+	auth_token_env TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
 	connect_timeout_seconds REAL NOT NULL DEFAULT 10,
 	invocation_timeout_seconds REAL NOT NULL DEFAULT 30,
@@ -421,6 +422,23 @@ func NewStore(path string) (*Store, error) {
 			time.Now().UTC().Format(time.RFC3339Nano),
 		); err != nil {
 			return fail(fmt.Errorf("record current task event sequence uniqueness migration: %w", err))
+		}
+	}
+	if version < 6 {
+		hasAuthTokenEnv, err := sqliteColumnExists(db, "mcp_servers", "auth_token_env")
+		if err != nil {
+			return fail(fmt.Errorf("check MCP auth token column: %w", err))
+		}
+		if !hasAuthTokenEnv {
+			if _, err := db.Exec(`ALTER TABLE mcp_servers ADD COLUMN auth_token_env TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fail(fmt.Errorf("add MCP auth token column: %w", err))
+			}
+		}
+		if _, err := db.Exec(
+			"INSERT OR REPLACE INTO schema_migrations (version, description, applied_at) VALUES (6, 'mcp http auth token reference', ?)",
+			time.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return fail(fmt.Errorf("record MCP auth token migration: %w", err))
 		}
 	}
 	if err := db.Ping(); err != nil {

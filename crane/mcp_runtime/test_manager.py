@@ -1,16 +1,20 @@
 import asyncio
 import json
+import os
 import unittest
+from unittest import mock
 from typing import Dict, List, Optional, Tuple
 
 from mcp.types import CallToolResult, TextContent, Tool
 
 from crane.mcp_runtime import (
+    MCPError,
     MCPManager,
     MCPServerConfig,
     MCPToolRecord,
     POLICY_ALLOWED,
     POLICY_APPROVAL_REQUIRED,
+    _http_auth_headers,
     action_fingerprint,
 )
 
@@ -243,6 +247,60 @@ class ManagerFailureIsolationTest(unittest.TestCase):
         self.assertEqual(timeout_session.calls, 1)
         self.assertEqual(malformed_session.calls, 1)
         self.assertEqual(healthy_session.calls, 1)
+
+
+class HTTPAuthConfigurationTest(unittest.TestCase):
+    def test_http_auth_token_reference_is_private_and_resolved_at_connect(self) -> None:
+        config = MCPServerConfig.from_dict({
+            "server_id": "http-auth",
+            "name": "HTTP Auth",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8788/mcp",
+            "auth_token_env": "CRANE_MCP_TEST_TOKEN",
+        })
+        self.assertEqual(config.auth_token_env, "CRANE_MCP_TEST_TOKEN")
+        public = config.public_dict()
+        self.assertEqual(public["auth_token_env"], "CRANE_MCP_TEST_TOKEN")
+        with mock.patch.dict(os.environ, {"CRANE_MCP_TEST_TOKEN": "private-token"}, clear=True):
+            self.assertEqual(
+                _http_auth_headers(config),
+                {"Authorization": "Bearer private-token"},
+            )
+            self.assertNotIn("private-token", json.dumps(public))
+
+    def test_missing_http_token_is_a_safe_configuration_error(self) -> None:
+        config = MCPServerConfig.from_dict({
+            "server_id": "http-auth",
+            "name": "HTTP Auth",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:8788/mcp",
+            "auth_token_env": "CRANE_MCP_TEST_TOKEN",
+        })
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(MCPError) as raised:
+                _http_auth_headers(config)
+        self.assertEqual(raised.exception.code, "mcp_authentication_missing")
+        self.assertNotIn("CRANE_MCP_TEST_TOKEN", raised.exception.message)
+
+    def test_stdio_auth_reference_is_rejected(self) -> None:
+        with self.assertRaises(MCPError):
+            MCPServerConfig.from_dict({
+                "server_id": "stdio",
+                "name": "Stdio",
+                "transport": "stdio",
+                "command": "python",
+                "auth_token_env": "CRANE_MCP_TEST_TOKEN",
+            })
+
+    def test_http_auth_failure_is_normalized_without_response_details(self) -> None:
+        class _HTTPStatusError(Exception):
+            def __init__(self) -> None:
+                super().__init__("401 Unauthorized for http://127.0.0.1:8788/mcp")
+                self.response = mock.Mock(status_code=401)
+
+        normalized = MCPManager._normalize_error(_HTTPStatusError(), "mcp_invocation_failed")
+        self.assertEqual(normalized.code, "mcp_authentication_failed")
+        self.assertNotIn("127.0.0.1", normalized.message)
 
 
 if __name__ == "__main__":
