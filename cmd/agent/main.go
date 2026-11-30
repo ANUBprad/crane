@@ -25,6 +25,7 @@ import (
 	"crane/internal/ghauth"
 	"crane/internal/localclient"
 	"crane/internal/runtimeenv"
+	workspacepath "crane/internal/workspace"
 	"crane/localapi"
 	"crane/localauth"
 	"crane/mcpruntime"
@@ -95,6 +96,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runTaskCancel(args[1:], stdout, stderr)
 	case "doctor":
 		return runDoctor(args[1:], stdout, stderr)
+	case "workspace":
+		return runWorkspace(args[1:], stdout, stderr)
 	case "update":
 		return runUpdate(args[1:], stdout, stderr)
 	case "uninstall":
@@ -109,15 +112,16 @@ func printUsage(stdout io.Writer) {
 	fmt.Fprintln(stdout, "")
 	fmt.Fprintln(stdout, "Usage:")
 	fmt.Fprintln(stdout, "  crane version              Print version and build metadata")
-	fmt.Fprintln(stdout, "  crane doctor               Report runtime and installation health")
+	fmt.Fprintln(stdout, "  crane doctor [--output json]  Report runtime, installation and workspace health")
+	fmt.Fprintln(stdout, "  crane workspace [path] [--output json]  Show the selected project directory")
 	fmt.Fprintln(stdout, "  crane init                 Create or migrate user configuration")
 	fmt.Fprintln(stdout, "  crane start|stop|status    Manage and inspect the supervisor")
 	fmt.Fprintln(stdout, "  crane models               List locally available Ollama models")
 	fmt.Fprintln(stdout, "  crane mcp list|add|remove  Manage MCP server registrations")
 	fmt.Fprintln(stdout, "  crane tasks list|show      Inspect persisted tasks")
-	fmt.Fprintln(stdout, "  crane run \"task\"            Submit a task and follow live progress")
-	fmt.Fprintln(stdout, "  crane create \"objective\" --workspace <dir>  Generate a project in an authorized workspace")
-	fmt.Fprintln(stdout, "  crane chat [flags]         Start or resume a persistent conversation")
+	fmt.Fprintln(stdout, "  crane run \"task\" [--workspace <dir>]  Submit a task; default workspace is the current directory")
+	fmt.Fprintln(stdout, "  crane create \"objective\" [--workspace <dir>]  Generate a project in an authorized workspace")
+	fmt.Fprintln(stdout, "  crane chat [flags] [--workspace <dir>]  Start or resume a persistent conversation")
 	fmt.Fprintln(stdout, "  crane status <task-id>     Report persisted task status")
 	fmt.Fprintln(stdout, "  crane result <task-id>     Print a completed task result")
 	fmt.Fprintln(stdout, "  crane cancel <task-id>     Request task cancellation")
@@ -562,7 +566,11 @@ func runTasksList(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	for _, task := range tasks {
-		fmt.Fprintf(stdout, "%s\t%s\n", task.ID, task.Status)
+		if task.Workspace != "" {
+			fmt.Fprintf(stdout, "%s\t%s\t%s\n", task.ID, task.Status, task.Workspace)
+		} else {
+			fmt.Fprintf(stdout, "%s\t%s\n", task.ID, task.Status)
+		}
 	}
 	return nil
 }
@@ -738,6 +746,7 @@ func runTaskCreate(args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	id := flags.String("id", "", "stable task identifier")
 	input := flags.String("input", "", "task description")
+	workspace := flags.String("workspace", "", "authorized workspace directory; defaults to the current directory")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -754,16 +763,64 @@ func runTaskCreate(args []string, stdout, stderr io.Writer) error {
 	if err := runtimeenv.EnsureDataDirectories(); err != nil {
 		return err
 	}
+	resolvedWorkspace, err := workspacepath.Resolve(*workspace)
+	if err != nil {
+		return err
+	}
 	store, err := persistence.NewStore(persistence.DBPath())
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	created, err := store.CreateTask(*id, "queued", *input)
+	created, err := store.CreateTaskWithWorkspace(*id, "queued", *input, resolvedWorkspace)
 	if err != nil {
 		return fmt.Errorf("create task: %w", err)
 	}
+	fmt.Fprintf(stdout, "workspace: %s\n", resolvedWorkspace)
 	fmt.Fprintf(stdout, "created task %s\n", created)
+	return nil
+}
+
+func runWorkspace(args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("workspace", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	output := flags.String("output", "text", "output mode: text or json")
+	if err := flags.Parse(normalizeFlagArgs(args, []string{"output"}, nil)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() > 1 {
+		return errors.New("workspace accepts at most one path")
+	}
+	mode, err := parseOutputMode(*output)
+	if err != nil {
+		return err
+	}
+	source := "current directory"
+	requested := ""
+	if flags.NArg() == 1 {
+		requested = strings.TrimSpace(flags.Arg(0))
+		source = "argument"
+	}
+	current, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("resolve current directory: %w", err)
+	}
+	resolved, err := workspacepath.Resolve(requested)
+	if err != nil {
+		return err
+	}
+	if mode == outputJSON {
+		emitJSONLine(stdout, map[string]any{
+			"workspace": resolved, "source": source, "current_directory": current,
+		})
+		return nil
+	}
+	fmt.Fprintf(stdout, "Workspace: %s\n", resolved)
+	fmt.Fprintf(stdout, "Source: %s\n", source)
+	fmt.Fprintf(stdout, "Current directory: %s\n", current)
 	return nil
 }
 
@@ -846,6 +903,10 @@ func runTaskPrompt(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	input, workspace, mode := parsed.input, parsed.workspace, parsed.mode
+	workspace, err = workspacepath.Resolve(workspace)
+	if err != nil {
+		return err
+	}
 	if err := runtimeenv.EnsureDataDirectories(); err != nil {
 		return err
 	}
@@ -883,8 +944,9 @@ func runTaskPrompt(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if mode == outputJSON {
-		emitJSONLine(stdout, map[string]any{"type": "task", "task_id": created.ID, "status": created.Status})
+		emitJSONLine(stdout, map[string]any{"type": "task", "task_id": created.ID, "status": created.Status, "workspace": workspace})
 	} else {
+		fmt.Fprintf(stderr, "workspace: %s\n", workspace)
 		fmt.Fprintf(stdout, "task %s %s\n", created.ID, created.Status)
 	}
 
@@ -929,8 +991,9 @@ func runCreate(args []string, stdout, stderr io.Writer) error {
 	if objective == "" {
 		return errors.New("usage: agent create \"<objective>\" --workspace <dir>")
 	}
-	if strings.TrimSpace(*workspace) == "" {
-		return errors.New("create requires --workspace <dir>")
+	resolvedWorkspace, err := workspacepath.Resolve(*workspace)
+	if err != nil {
+		return err
 	}
 	if *planOnly {
 		objective = "[PLAN ONLY] " + objective
@@ -966,15 +1029,15 @@ func runCreate(args []string, stdout, stderr io.Writer) error {
 	}
 	healthCancel()
 
-	fmt.Fprintf(stderr, "workspace: %s\n", *workspace)
+	fmt.Fprintf(stderr, "workspace: %s\n", resolvedWorkspace)
 	submitCtx, submitCancel := context.WithTimeout(ctx, 30*time.Second)
-	created, err := submitTask(submitCtx, client, id, objective, *workspace)
+	created, err := submitTask(submitCtx, client, id, objective, resolvedWorkspace)
 	submitCancel()
 	if err != nil {
 		return err
 	}
 	if mode == outputJSON {
-		emitJSONLine(stdout, map[string]any{"type": "task", "task_id": created.ID, "status": created.Status, "workspace": *workspace})
+		emitJSONLine(stdout, map[string]any{"type": "task", "task_id": created.ID, "status": created.Status, "workspace": resolvedWorkspace})
 	} else {
 		fmt.Fprintf(stdout, "task %s %s\n", created.ID, created.Status)
 	}
@@ -1034,7 +1097,8 @@ func runChat(args []string, stdout, stderr io.Writer) error {
 	list := flags.Bool("list", false, "list recent conversations")
 	historyID := flags.String("history", "", "show history for a conversation ID")
 	limit := flags.Int("limit", 20, "maximum records/messages to show")
-	if err := flags.Parse(args); err != nil {
+	workspace := flags.String("workspace", "", "authorized workspace directory; defaults to the current directory")
+	if err := flags.Parse(normalizeFlagArgs(args, []string{"resume", "history", "limit", "workspace"}, []string{"list"})); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -1088,7 +1152,11 @@ func runChat(args []string, stdout, stderr io.Writer) error {
 	// One-shot mode: remaining args are treated as a single prompt.
 	prompt := strings.TrimSpace(strings.Join(flags.Args(), " "))
 	if prompt != "" {
-		return chatTurn(context.Background(), client, conversationID, prompt, stdout, stderr)
+		resolvedWorkspace, err := workspacepath.Resolve(*workspace)
+		if err != nil {
+			return err
+		}
+		return chatTurn(context.Background(), client, conversationID, prompt, resolvedWorkspace, stdout, stderr)
 	}
 
 	// Interactive mode.
@@ -1102,10 +1170,19 @@ func runChat(args []string, stdout, stderr io.Writer) error {
 		if prompt == "" {
 			return errors.New("chat requires a prompt, --resume, --list, or --history")
 		}
-		return chatTurn(context.Background(), client, conversationID, prompt, stdout, stderr)
+		resolvedWorkspace, err := workspacepath.Resolve(*workspace)
+		if err != nil {
+			return err
+		}
+		return chatTurn(context.Background(), client, conversationID, prompt, resolvedWorkspace, stdout, stderr)
 	}
 
+	resolvedWorkspace, err := workspacepath.Resolve(*workspace)
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(stdout, "CRANE chat (%s)\n", conversationID)
+	fmt.Fprintf(stdout, "Workspace: %s\n", resolvedWorkspace)
 	fmt.Fprintln(stdout, "Type /exit to quit, /history to show messages, /id to print conversation ID.")
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
@@ -1134,7 +1211,7 @@ func runChat(args []string, stdout, stderr io.Writer) error {
 			}
 			continue
 		}
-		if err := chatTurn(context.Background(), client, conversationID, line, stdout, stderr); err != nil {
+		if err := chatTurn(context.Background(), client, conversationID, line, resolvedWorkspace, stdout, stderr); err != nil {
 			fmt.Fprintf(stderr, "CRANE: %v\n", err)
 		}
 	}
@@ -1752,7 +1829,7 @@ func emitTaskResult(stdout, stderr io.Writer, mode outputMode, renderer *taskStr
 	return nil
 }
 
-func chatTurn(ctx context.Context, client *localclient.Client, conversationID, prompt string, stdout, stderr io.Writer) error {
+func chatTurn(ctx context.Context, client *localclient.Client, conversationID, prompt, workspace string, stdout, stderr io.Writer) error {
 	if _, err := client.AppendConversationMessage(ctx, conversationID, "user", prompt, ""); err != nil {
 		return fmt.Errorf("persist user message: %w", err)
 	}
@@ -1770,7 +1847,7 @@ func chatTurn(ctx context.Context, client *localclient.Client, conversationID, p
 		return err
 	}
 	submitCtx, submitCancel := context.WithTimeout(ctx, 30*time.Second)
-	_, err = client.CreateTaskWithContext(submitCtx, taskID, prompt, conversationID, contextMessages, "")
+	_, err = client.CreateTaskWithContext(submitCtx, taskID, prompt, conversationID, contextMessages, workspace)
 	submitCancel()
 	if err != nil {
 		return fmt.Errorf("submit chat task: %w", err)
@@ -1928,7 +2005,7 @@ func runTaskStatus(args []string, stdout, stderr io.Writer) error {
 	if mode == outputJSON {
 		obj := map[string]any{
 			"task_id": record.ID, "status": record.Status, "error": record.Error,
-			"updated_at": record.UpdatedAt, "completed_at": record.CompletedAt,
+			"workspace": record.Workspace, "updated_at": record.UpdatedAt, "completed_at": record.CompletedAt,
 		}
 		if record.Result != "" {
 			var result map[string]any
@@ -1946,6 +2023,9 @@ func runTaskStatus(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	fmt.Fprintf(stdout, "ID: %s\nStatus: %s\n", record.ID, record.Status)
+	if record.Workspace != "" {
+		fmt.Fprintf(stdout, "Workspace: %s\n", record.Workspace)
+	}
 	if record.Result != "" {
 		var result map[string]any
 		if err := json.Unmarshal([]byte(record.Result), &result); err == nil {
@@ -2067,14 +2147,22 @@ func readTaskRecord(id string) (persistence.TaskRecord, error) {
 }
 
 type doctorReport struct {
-	Status       string        `json:"status"`
-	Installation installDoctor `json:"installation"`
-	Runtime      runtimeDoctor `json:"runtime"`
-	SQLite       sqliteDoctor  `json:"sqlite"`
-	MCP          mcpDoctor     `json:"mcp"`
-	Provider     string        `json:"provider"`
-	Ollama       ollamaDoctor  `json:"ollama"`
-	Issues       []doctorIssue `json:"issues"`
+	Status       string          `json:"status"`
+	Installation installDoctor   `json:"installation"`
+	Runtime      runtimeDoctor   `json:"runtime"`
+	SQLite       sqliteDoctor    `json:"sqlite"`
+	MCP          mcpDoctor       `json:"mcp"`
+	Workspace    workspaceDoctor `json:"workspace"`
+	Provider     string          `json:"provider"`
+	Ollama       ollamaDoctor    `json:"ollama"`
+	Issues       []doctorIssue   `json:"issues"`
+}
+
+type workspaceDoctor struct {
+	CurrentDirectory string `json:"current_directory"`
+	Resolved         string `json:"resolved"`
+	Valid            bool   `json:"valid"`
+	Error            string `json:"error,omitempty"`
 }
 
 type installDoctor struct {
@@ -2260,10 +2348,23 @@ func runAuthLogout(args []string, stdout, stderr io.Writer) error {
 }
 
 func runDoctor(args []string, stdout, stderr io.Writer) error {
-	if len(args) != 0 {
-		return errors.New("doctor accepts no arguments")
+	mode, err := parseOutputFlag(args, stderr)
+	if err != nil {
+		return err
 	}
 	report := collectDoctorReport()
+	if mode == outputJSON {
+		emitJSONLine(stdout, report)
+	} else {
+		renderDoctorReport(report, stdout)
+	}
+	if !report.Runtime.Available || !report.SQLite.Available || !report.MCP.ModulesAvailable {
+		return errors.New("required CRANE runtime components are unavailable")
+	}
+	return nil
+}
+
+func renderDoctorReport(report doctorReport, stdout io.Writer) {
 	yesNo := func(value bool) string {
 		if value {
 			return "yes"
@@ -2286,6 +2387,10 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "SQLite available: %s\n", yesNo(report.SQLite.Available))
 	fmt.Fprintf(stdout, "SQLite path: %s\n", report.SQLite.Path)
+	fmt.Fprintf(stdout, "Workspace valid: %s\n", yesNo(report.Workspace.Valid))
+	if report.Workspace.Resolved != "" {
+		fmt.Fprintf(stdout, "Workspace: %s\n", report.Workspace.Resolved)
+	}
 	fmt.Fprintf(stdout, "MCP modules available: %s\n", yesNo(report.MCP.ModulesAvailable))
 	fmt.Fprintf(stdout, "MCP supervisor reachable: %s\n", yesNo(report.MCP.Supervisor))
 	if report.MCP.Supervisor {
@@ -2307,10 +2412,6 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "  - [%s] %s\n", issue.Code, issue.Message)
 		}
 	}
-	if !report.Runtime.Available || !report.SQLite.Available || !report.MCP.ModulesAvailable {
-		return errors.New("required CRANE runtime components are unavailable")
-	}
-	return nil
 }
 
 func collectDoctorReport() doctorReport {
@@ -2325,6 +2426,18 @@ func collectDoctorReport() doctorReport {
 		},
 		Runtime: runtimeDoctor{Modules: map[string]bool{}},
 		MCP:     mcpDoctor{Modules: map[string]bool{}},
+	}
+	if current, err := os.Getwd(); err != nil {
+		report.Workspace.Error = err.Error()
+	} else {
+		report.Workspace.CurrentDirectory = current
+		if resolved, resolveErr := workspacepath.Validate(current); resolveErr != nil {
+			report.Workspace.Error = resolveErr.Error()
+			report.addIssue("workspace_invalid", resolveErr.Error())
+		} else {
+			report.Workspace.Resolved = resolved
+			report.Workspace.Valid = true
+		}
 	}
 	if err := runtimeenv.ApplyConfig(); err != nil {
 		report.addIssue("configuration_invalid", err.Error())

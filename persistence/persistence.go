@@ -250,6 +250,7 @@ type TaskRecord struct {
 	StartedAt             string `json:"started_at,omitempty"`
 	CompletedAt           string `json:"completed_at,omitempty"`
 	Status                string `json:"status"`
+	Workspace             string `json:"workspace,omitempty"`
 	Result                string `json:"result,omitempty"`
 	Error                 string `json:"error,omitempty"`
 	WorkflowRef           string `json:"workflow_ref,omitempty"`
@@ -441,6 +442,24 @@ func NewStore(path string) (*Store, error) {
 			return fail(fmt.Errorf("record MCP auth token migration: %w", err))
 		}
 	}
+	if version < 7 {
+		hasWorkspace, err := sqliteColumnExists(db, "tasks", "workspace")
+		if err != nil {
+			return fail(fmt.Errorf("check task workspace column: %w", err))
+		}
+		if !hasWorkspace {
+			if _, err := db.Exec(`ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fail(fmt.Errorf("add task workspace column: %w", err))
+			}
+		}
+		if _, err := db.Exec(
+			"INSERT OR REPLACE INTO schema_migrations (version, description, applied_at) VALUES (7, 'durable task workspace', ?)",
+			time.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return fail(fmt.Errorf("record task workspace migration: %w", err))
+		}
+		version = 7
+	}
 	if err := db.Ping(); err != nil {
 		return fail(fmt.Errorf("SQLite ping: %w", err))
 	}
@@ -463,6 +482,12 @@ func (s *Store) Close() error {
 
 // CreateTask creates a task with its caller-supplied stable ID.
 func (s *Store) CreateTask(id, status, input string) (string, error) {
+	return s.CreateTaskWithWorkspace(id, status, input, "")
+}
+
+// CreateTaskWithWorkspace creates a task whose authorized workspace is durable
+// from admission onward, before any Python runtime checkpoint exists.
+func (s *Store) CreateTaskWithWorkspace(id, status, input, workspace string) (string, error) {
 	if id == "" {
 		return "", errors.New("task ID must not be empty")
 	}
@@ -471,8 +496,8 @@ func (s *Store) CreateTask(id, status, input string) (string, error) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.db.Exec(
-		"INSERT INTO tasks (id, created_at, status, input) VALUES (?, ?, ?, ?)",
-		id, now, status, input,
+		"INSERT INTO tasks (id, created_at, status, input, workspace) VALUES (?, ?, ?, ?, ?)",
+		id, now, status, input, workspace,
 	)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
@@ -485,16 +510,17 @@ func (s *Store) CreateTask(id, status, input string) (string, error) {
 
 // GetTask retrieves a task by ID, normalizing nullable fields to empty strings.
 func (s *Store) GetTask(id string) (map[string]string, error) {
-	var createdAt, status, input, result, taskErr sql.NullString
+	var createdAt, status, input, result, taskErr, workspace sql.NullString
 	err := s.db.QueryRow(
-		"SELECT created_at, status, input, result, error FROM tasks WHERE id = ?", id,
-	).Scan(&createdAt, &status, &input, &result, &taskErr)
+		"SELECT created_at, status, input, result, error, workspace FROM tasks WHERE id = ?", id,
+	).Scan(&createdAt, &status, &input, &result, &taskErr, &workspace)
 	if err != nil {
 		return nil, fmt.Errorf("get task %q: %w", id, err)
 	}
 	return map[string]string{
 		"id": id, "created_at": createdAt.String, "status": status.String,
 		"input": input.String, "result": result.String, "error": taskErr.String,
+		"workspace": workspace.String,
 	}, nil
 }
 
@@ -529,6 +555,7 @@ func (s *Store) GetTaskRecord(id string) (TaskRecord, error) {
 		       COALESCE(t.started_at, ''),
 		       COALESCE(t.completed_at, ''),
 		       COALESCE(t.status, ''),
+		       COALESCE(t.workspace, ''),
 		       COALESCE(t.result, ''),
 		       COALESCE(t.error, ''),
 		       COALESCE(t.workflow_ref, ''),
@@ -537,7 +564,7 @@ func (s *Store) GetTaskRecord(id string) (TaskRecord, error) {
 		FROM tasks t WHERE t.id = ?`, id,
 	).Scan(
 		&record.ID, &record.CreatedAt, &record.StartedAt, &record.CompletedAt,
-		&record.Status, &record.Result, &record.Error, &record.WorkflowRef,
+		&record.Status, &record.Workspace, &record.Result, &record.Error, &record.WorkflowRef,
 		&record.SchemaVersion, &checkpointAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -565,6 +592,7 @@ func (s *Store) ListTaskRecords() ([]TaskRecord, error) {
 		       COALESCE(t.started_at, ''),
 		       COALESCE(t.completed_at, ''),
 		       COALESCE(t.status, ''),
+		       COALESCE(t.workspace, ''),
 		       COALESCE(t.workflow_ref, ''),
 		       COALESCE(t.schema_version, ''),
 		       COALESCE((SELECT MAX(timestamp) FROM checkpoints WHERE task_id = t.id), '')
@@ -581,7 +609,7 @@ func (s *Store) ListTaskRecords() ([]TaskRecord, error) {
 		var checkpointAt string
 		if err := rows.Scan(
 			&record.ID, &record.CreatedAt, &record.StartedAt, &record.CompletedAt,
-			&record.Status, &record.WorkflowRef, &record.SchemaVersion, &checkpointAt,
+			&record.Status, &record.Workspace, &record.WorkflowRef, &record.SchemaVersion, &checkpointAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan task record: %w", err)
 		}
@@ -965,7 +993,7 @@ func (s *Store) ListTasksByStatus(statuses ...string) ([]TaskRecord, error) {
 		args[i] = status
 	}
 	rows, err := s.db.Query(fmt.Sprintf(`
-		SELECT id, COALESCE(created_at, ''), COALESCE(status, ''), COALESCE(input, '')
+		SELECT id, COALESCE(created_at, ''), COALESCE(status, ''), COALESCE(input, ''), COALESCE(workspace, '')
 		FROM tasks WHERE status IN (%s) ORDER BY created_at ASC, id ASC`, strings.Join(placeholders, ",")), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks by status: %w", err)
@@ -975,7 +1003,7 @@ func (s *Store) ListTasksByStatus(statuses ...string) ([]TaskRecord, error) {
 	for rows.Next() {
 		var record TaskRecord
 		var input string
-		if err := rows.Scan(&record.ID, &record.CreatedAt, &record.Status, &input); err != nil {
+		if err := rows.Scan(&record.ID, &record.CreatedAt, &record.Status, &input, &record.Workspace); err != nil {
 			return nil, fmt.Errorf("scan recoverable task: %w", err)
 		}
 		records = append(records, record)

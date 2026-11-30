@@ -170,8 +170,8 @@ func TestLegacyV1DatabaseMigratesWithoutLosingTasksEventsApprovalsOrCheckpoints(
 	}
 	defer store.Close()
 	version, err := store.MigrationVersion()
-	if err != nil || version != 6 {
-		t.Fatalf("MigrationVersion() = %d, %v; want 6", version, err)
+	if err != nil || version != 7 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 7", version, err)
 	}
 	record, err := store.GetTaskRecord("legacy-upgrade-task")
 	if err != nil {
@@ -244,6 +244,32 @@ func TestTaskCRUDAndStatusTimestamps(t *testing.T) {
 	}
 	if err := store.UpdateTaskStatus("missing", "running"); err == nil {
 		t.Fatal("expected missing task update to fail")
+	}
+}
+
+func TestTaskWorkspaceIsDurableBeforeCheckpoint(t *testing.T) {
+	store := newTestStore(t)
+	workspace := `C:\projects\My Project\Ünicode`
+	if _, err := store.CreateTaskWithWorkspace("workspace-task", "queued", "fix tests", workspace); err != nil {
+		t.Fatalf("CreateTaskWithWorkspace() error = %v", err)
+	}
+	record, err := store.GetTaskRecord("workspace-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Workspace != workspace {
+		t.Fatalf("record workspace = %q, want %q", record.Workspace, workspace)
+	}
+	recoverable, err := store.ListTasksByStatus("queued")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recoverable) != 1 || recoverable[0].Workspace != workspace {
+		t.Fatalf("recoverable workspace = %#v, want %q", recoverable, workspace)
+	}
+	task, err := store.GetTask("workspace-task")
+	if err != nil || task["workspace"] != workspace {
+		t.Fatalf("GetTask workspace = %q, error = %v", task["workspace"], err)
 	}
 }
 
@@ -396,8 +422,8 @@ func TestCurrentEventSequenceUniquenessMigrationPreservesLegacyZeros(t *testing.
 	}
 	defer store.Close()
 	version, err := store.MigrationVersion()
-	if err != nil || version != 6 {
-		t.Fatalf("MigrationVersion() = %d, %v; want 6", version, err)
+	if err != nil || version != 7 {
+		t.Fatalf("MigrationVersion() = %d, %v; want 7", version, err)
 	}
 	var indexes int
 	if err := store.db.QueryRow(

@@ -45,6 +45,7 @@ func TestHelperRuntime(t *testing.T) {
 			Type       string          `json:"type"`
 			TaskID     string          `json:"task_id"`
 			Resume     bool            `json:"resume"`
+			Workspace  string          `json:"workspace"`
 			Checkpoint json.RawMessage `json:"checkpoint"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &message) != nil {
@@ -109,6 +110,14 @@ func TestHelperRuntime(t *testing.T) {
 			if mode == "wait" {
 				write(taskStateMessage(message.TaskID, "running", "executing", false))
 				continue
+			}
+			if mode == "workspace-echo" {
+				write(taskStateMessage(message.TaskID, "running", "executing", false))
+				write(taskResultMessage(message.TaskID, "succeeded", map[string]any{
+					"response":  "helper result",
+					"workspace": message.Workspace,
+				}, ""))
+				return
 			}
 			write(taskStateMessage(message.TaskID, "running", "executing", false))
 			write(map[string]any{
@@ -695,6 +704,45 @@ func TestAdmitTaskExecutesAndPersistsResult(t *testing.T) {
 	for _, required := range []string{"task_admitted", "task_starting", "checkpoint", "workflow_started", "task_finished"} {
 		if !hasEventType(events, required) {
 			t.Fatalf("missing persisted event %q in %#v", required, events)
+		}
+	}
+}
+
+func TestAdmitTasksKeepWorkspaceContextIsolated(t *testing.T) {
+	s, store := newHelperSupervisor(t, "workspace-echo")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	workspaceA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspaceB, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := map[string]string{
+		"workspace-task-a": workspaceA,
+		"workspace-task-b": workspaceB,
+	}
+	for taskID, workspace := range tasks {
+		if _, err := s.AdmitTaskWithContext(taskID, "inspect the authorized project", "", nil, workspace); err != nil {
+			t.Fatalf("AdmitTaskWithContext(%q): %v", taskID, err)
+		}
+	}
+	for taskID, workspace := range tasks {
+		record := waitForStatusTimeout(t, store, taskID, "succeeded", 20*time.Second)
+		if record.Workspace != workspace {
+			t.Fatalf("task %q persisted workspace = %q, want %q", taskID, record.Workspace, workspace)
+		}
+		var result map[string]string
+		if err := json.Unmarshal([]byte(record.Result), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result["workspace"] != workspace {
+			t.Fatalf("task %q runtime workspace = %q, want %q", taskID, result["workspace"], workspace)
 		}
 	}
 }

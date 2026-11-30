@@ -21,6 +21,7 @@ from crane.mcp_runtime import (
     _http_auth_headers,
     _preflight_http_auth,
     action_fingerprint,
+    configure_manager,
 )
 
 
@@ -512,6 +513,84 @@ class HTTPAuthConfigurationTest(unittest.TestCase):
         normalized = MCPManager._normalize_error(grouped, "mcp_connect_failed")
         self.assertEqual(normalized.code, "mcp_authentication_failed")
         self.assertNotIn("127.0.0.1", normalized.message)
+
+
+class WorkspaceScopeTest(unittest.TestCase):
+    def test_fingerprint_binds_authorized_workspace(self) -> None:
+        project_a = str(Path(tempfile.gettempdir()) / "Project A")
+        project_b = str(Path(tempfile.gettempdir()) / "Project B")
+        without = action_fingerprint("task-workspace", "srv", "delete_record", {"id": "one"})
+        with_a = action_fingerprint("task-workspace", "srv", "delete_record", {"id": "one"}, project_a)
+        with_b = action_fingerprint("task-workspace", "srv", "delete_record", {"id": "one"}, project_b)
+
+        self.assertNotEqual(without, with_a)
+        self.assertNotEqual(with_a, with_b)
+        self.assertEqual(
+            with_a,
+            action_fingerprint("task-workspace", "srv", "delete_record", {"id": "one"}, project_a),
+        )
+
+    def test_invocation_record_reports_workspace(self) -> None:
+        project = str(Path(tempfile.gettempdir()) / "Project A")
+        manager, _ = _manager_for_payload({"status": "succeeded", "exit_code": 0, "stdout": "ok"})
+        manager.workspace = project
+
+        record = asyncio.run(manager.invoke("srv", "run_python", {}))
+
+        self.assertEqual(record.workspace, project)
+        self.assertEqual(record.to_dict()["workspace"], project)
+
+    def test_stdio_server_starts_in_authorized_workspace(self) -> None:
+        captured: Dict[str, object] = {}
+
+        class _StdioTransport:
+            def __init__(self, params: object) -> None:
+                captured["params"] = params
+
+            async def __aenter__(self) -> Tuple[object, object]:
+                return object(), object()
+
+            async def __aexit__(self, *exc: object) -> bool:
+                return False
+
+        class _Session:
+            async def __aenter__(self) -> "_Session":
+                return self
+
+            async def __aexit__(self, *exc: object) -> bool:
+                return False
+
+            async def initialize(self) -> None:
+                return None
+
+            async def list_tools(self, cursor: Optional[str] = None) -> object:
+                return mock.Mock(tools=[], nextCursor=None)
+
+        async def scenario() -> object:
+            manager = MCPManager(workspace=str(Path(tempfile.gettempdir()) / "Project A"))
+            config = MCPServerConfig(
+                server_id="srv", name="srv", transport="stdio",
+                command="python", args=(), connect_timeout_seconds=5,
+            )
+            manager.add_config(config)
+            try:
+                await manager.connect(config)
+                return captured["params"]
+            finally:
+                await manager.disconnect("srv")
+
+        with mock.patch("crane.mcp_runtime.stdio_client", side_effect=_StdioTransport):
+            with mock.patch("crane.mcp_runtime.ClientSession", return_value=_Session()):
+                params = asyncio.run(scenario())
+
+        self.assertEqual(getattr(params, "cwd"), str(Path(tempfile.gettempdir()) / "Project A"))
+
+    def test_configure_manager_binds_workspace(self) -> None:
+        project = str(Path(tempfile.gettempdir()) / "Unicode Pröject")
+        manager = configure_manager(
+            task_id="task-config", configs=[], granted_fingerprints=[], workspace=project,
+        )
+        self.assertEqual(manager.workspace, project)
 
 
 if __name__ == "__main__":

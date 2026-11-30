@@ -14,8 +14,8 @@ func TestMCPSchemaMigrationAndRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrationVersion() error = %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("MigrationVersion() = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("MigrationVersion() = %d, want 7", version)
 	}
 
 	server := MCPServerRecord{
@@ -209,6 +209,21 @@ func TestApprovalFingerprintBindsTaskAndDetectsArgTampering(t *testing.T) {
 	tampered := ApprovalFingerprint("task-a", "srv", "delete_test_record", map[string]any{"id": "two"})
 	if tampered == a {
 		t.Fatal("altered arguments produced same approval fingerprint")
+	}
+}
+
+func TestApprovalFingerprintBindsAuthorizedWorkspace(t *testing.T) {
+	args := map[string]any{"id": "one"}
+	projectA := `C:\projects\Project A`
+	projectB := `C:\projects\Project B`
+	withoutWorkspace := ApprovalFingerprint("task-a", "srv", "delete_test_record", args)
+	withA := ApprovalFingerprint("task-a", "srv", "delete_test_record", args, projectA)
+	withB := ApprovalFingerprint("task-a", "srv", "delete_test_record", args, projectB)
+	if withoutWorkspace == withA || withA == withB {
+		t.Fatalf("workspace must bind fingerprint: %q %q %q", withoutWorkspace, withA, withB)
+	}
+	if again := ApprovalFingerprint("task-a", "srv", "delete_test_record", args, projectA); again != withA {
+		t.Fatalf("fingerprint is not stable for the same workspace: %q %q", again, withA)
 	}
 }
 

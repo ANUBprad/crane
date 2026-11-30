@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -189,6 +190,44 @@ func TestRunSubmitsAuthorizedWorkspaceForActionTasks(t *testing.T) {
 	}
 }
 
+func TestWorkspaceCommandReportsCanonicalCurrentDirectory(t *testing.T) {
+	project := t.TempDir()
+	expected, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(project); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
+
+	var out, errOut bytes.Buffer
+	if err := run([]string{"workspace", "--output", "json"}, &out, &errOut); err != nil {
+		t.Fatalf("workspace error = %v; stderr = %q", err, errOut.String())
+	}
+	var report struct {
+		Workspace        string `json:"workspace"`
+		Source           string `json:"source"`
+		CurrentDirectory string `json:"current_directory"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &report); err != nil {
+		t.Fatalf("workspace JSON = %q: %v", out.String(), err)
+	}
+	if !strings.EqualFold(report.Workspace, expected) {
+		t.Fatalf("workspace = %q, want %q", report.Workspace, expected)
+	}
+	if report.Source != "current directory" {
+		t.Fatalf("source = %q, want current directory", report.Source)
+	}
+	if !strings.EqualFold(report.CurrentDirectory, project) {
+		t.Fatalf("current_directory = %q, want %q", report.CurrentDirectory, project)
+	}
+}
+
 func TestDoctorReportsOllamaConfigurationWithoutTaskData(t *testing.T) {
 	if _, err := exec.LookPath("python"); err != nil {
 		t.Skip("python is not available on PATH")
@@ -220,6 +259,35 @@ func TestDoctorReportsOllamaConfigurationWithoutTaskData(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "private input") {
 		t.Fatalf("doctor output exposed task data: %q", out.String())
+	}
+}
+
+func TestDoctorAcceptsJSONOutputFlag(t *testing.T) {
+	if _, err := exec.LookPath("python"); err != nil {
+		t.Skip("python is not available on PATH")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CRANE_PYTHON", "python")
+	t.Setenv("CRANE_PYTHON_HOME", root)
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+	t.Setenv("CRANE_OLLAMA_CONNECT_TIMEOUT_SECONDS", "0.1")
+
+	var out, errOut bytes.Buffer
+	if err := run([]string{"doctor", "--output", "json"}, &out, &errOut); err != nil {
+		t.Fatalf("doctor --output json error = %v; stderr = %q", err, errOut.String())
+	}
+	var report map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &report); err != nil {
+		t.Fatalf("doctor JSON = %q: %v", out.String(), err)
+	}
+	if _, ok := report["workspace"].(map[string]any); !ok {
+		t.Fatalf("doctor JSON missing workspace diagnostics: %q", out.String())
+	}
+	if _, ok := report["issues"].([]any); !ok {
+		t.Fatalf("doctor JSON missing issues: %q", out.String())
 	}
 }
 

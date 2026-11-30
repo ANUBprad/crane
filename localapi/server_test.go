@@ -53,7 +53,7 @@ func (m *mockController) AdmitTask(id, input string) (persistence.TaskRecord, er
 }
 
 func (m *mockController) AdmitTaskWithContext(id, input string, conversationID string, conversationMessages []python_protocol.ConversationMessage, workspace string) (persistence.TaskRecord, error) {
-	if _, err := m.store.CreateTask(id, "queued", input); err != nil {
+	if _, err := m.store.CreateTaskWithWorkspace(id, "queued", input, workspace); err != nil {
 		return persistence.TaskRecord{}, err
 	}
 	m.admitted <- id
@@ -852,5 +852,56 @@ func TestEventStreamExpiredCursorReturnsTaskSnapshot(t *testing.T) {
 	}
 	if response.Data.Reason != "event_cursor_expired" || response.Data.Task.ID != "api-running" {
 		t.Fatalf("expired cursor response = %#v", response.Data)
+	}
+}
+
+func TestTaskAdmissionValidatesAndCanonicalizesWorkspace(t *testing.T) {
+	state := newTestState(t)
+	httpServer := httptest.NewServer(state.newServer(t))
+	defer httpServer.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{
+		"id":        "api-workspace-task",
+		"input":     "inspect this project",
+		"workspace": filepath.Join(project, "child", ".."),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, header, response := apiRequest(t, client, httpServer.URL, http.MethodPost, "/v1/tasks", state.token, body)
+	envelope := decodeEnvelope(t, status, header, response)
+	if status != http.StatusCreated {
+		t.Fatalf("workspace admission status = %d, body = %s", status, response)
+	}
+	var created struct {
+		Task persistence.TaskRecord `json:"task"`
+	}
+	if err := json.Unmarshal(envelope.Data, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Task.Workspace != project {
+		t.Fatalf("task workspace = %q, want canonical %q", created.Task.Workspace, project)
+	}
+	stored, err := state.store.GetTaskRecord("api-workspace-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Workspace != project {
+		t.Fatalf("stored workspace = %q, want %q", stored.Workspace, project)
+	}
+
+	body = []byte(`{"id":"api-relative-workspace","input":"work","workspace":"relative-project"}`)
+	status, header, response = apiRequest(t, client, httpServer.URL, http.MethodPost, "/v1/tasks", state.token, body)
+	envelope = decodeEnvelope(t, status, header, response)
+	if status != http.StatusBadRequest || envelope.Error == nil || envelope.Error.Code != "invalid_workspace" {
+		t.Fatalf("relative workspace admission: status = %d, body = %s", status, response)
+	}
+	if _, err := state.store.GetTaskRecord("api-relative-workspace"); err == nil {
+		t.Fatal("task with invalid workspace was persisted")
 	}
 }

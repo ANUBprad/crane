@@ -860,7 +860,7 @@ def _mcp_invocation_scope(state: WorkflowState, invocation: Dict[str, Any]) -> s
     arguments = invocation.get("arguments") if isinstance(invocation.get("arguments"), dict) else {}
     if not server_id or not tool_name:
         return ""
-    return action_fingerprint(state.task_id, server_id, tool_name, arguments)
+    return action_fingerprint(state.task_id, server_id, tool_name, arguments, state.workspace)
 
 
 def _record_pending_mcp_approval(
@@ -2010,7 +2010,7 @@ async def _execute_tool_direct(state: WorkflowState, step: PlanStep, manager: MC
         state,
         "mcp_tool",
         step.step_id,
-        action_digest=action_fingerprint(state.task_id, server_id, name, args),
+        action_digest=action_fingerprint(state.task_id, server_id, name, args, state.workspace),
         invocation_id=str(uuid.uuid4()),
         server_id=server_id,
         tool_name=name,
@@ -3683,10 +3683,20 @@ def _graph():
         return _COMPILED_GRAPH
 
 
-async def _build_manager(task_id: str, mcp_servers: Optional[List[Dict[str, Any]]], granted_approvals: Optional[List[str]]) -> Optional[MCPManager]:
+async def _build_manager(
+    task_id: str,
+    mcp_servers: Optional[List[Dict[str, Any]]],
+    granted_approvals: Optional[List[str]],
+    workspace: Optional[str] = None,
+) -> Optional[MCPManager]:
     if not mcp_servers:
         return None
-    manager = configure_manager(task_id=task_id, configs=mcp_servers, granted_fingerprints=granted_approvals or [])
+    manager = configure_manager(
+        task_id=task_id,
+        configs=mcp_servers,
+        granted_fingerprints=granted_approvals or [],
+        workspace=workspace,
+    )
     connect_results = await connect_all(manager)
     if not any(connect_results.values()):
         logger.warning("no MCP servers connected: %s", connect_results)
@@ -3789,7 +3799,7 @@ async def execute_task(
                 env_restore[name] = os.environ.get(name)
                 os.environ[name] = str(value)
         # Connect MCP before planning so tool discovery is real.
-        manager = await _build_manager(task_id, mcp_servers, granted_approvals)
+        manager = await _build_manager(task_id, mcp_servers, granted_approvals, state.workspace)
         tools = _available_tools(manager)
         state.runtime_context = build_runtime_context(
             user_input=state.user_input,

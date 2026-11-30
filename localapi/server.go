@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"crane/internal/workspace"
 	"crane/localauth"
 	"crane/persistence"
 	"crane/python_protocol"
@@ -476,6 +477,14 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 	if len(request.ConversationMessages) > 200 {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return
+	}
+	if strings.TrimSpace(request.Workspace) != "" {
+		canonical, err := workspace.Validate(request.Workspace)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_workspace")
+			return
+		}
+		request.Workspace = canonical
 	}
 	for _, m := range request.ConversationMessages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))

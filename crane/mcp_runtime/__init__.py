@@ -150,15 +150,24 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def action_fingerprint(task_id: Optional[str], server_id: str, tool_name: str, arguments: Dict[str, Any]) -> str:
+def action_fingerprint(
+    task_id: Optional[str],
+    server_id: str,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    workspace: Optional[str] = None,
+) -> str:
     context = str(task_id or "").strip() or "mcp-daemon"
-    payload = canonical_json({
+    payload = {
         "task_id": context,
         "server_id": server_id,
         "tool_name": tool_name,
         "arguments": arguments,
-    })
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    }
+    normalized_workspace = str(workspace or "").strip()
+    if normalized_workspace:
+        payload["workspace"] = normalized_workspace
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def _model_tool_prefix(server_id: str, server_ids: Sequence[str]) -> str:
@@ -445,11 +454,13 @@ class MCPInvocationRecord:
     error: Optional[str] = None
     policy_decision: str = POLICY_ALLOWED
     task_id: Optional[str] = None
+    workspace: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return redact({
             "invocation_id": self.invocation_id,
             "task_id": self.task_id,
+            "workspace": self.workspace,
             "server_id": self.server_id,
             "server_name": self.server_name,
             "tool_name": self.tool_name,
@@ -591,8 +602,14 @@ class _PolicyInterceptor:
 class MCPManager:
     """Owns MCP sessions, discovery, policy checks and invocation records."""
 
-    def __init__(self, task_id: Optional[str] = None, granted_fingerprints: Optional[Set[str]] = None) -> None:
+    def __init__(
+        self,
+        task_id: Optional[str] = None,
+        granted_fingerprints: Optional[Set[str]] = None,
+        workspace: Optional[str] = None,
+    ) -> None:
         self.task_id = task_id
+        self.workspace = str(workspace or "").strip() or None
         self.granted_fingerprints: Set[str] = set(granted_fingerprints or ())
         self._servers: Dict[str, _ManagedServer] = {}
         self._lock = asyncio.Lock()
@@ -624,9 +641,11 @@ class MCPManager:
         self,
         task_id: Optional[str] = None,
         granted_fingerprints: Optional[Sequence[str]] = None,
+        workspace: Optional[str] = None,
     ) -> None:
-        """Bind the manager to one task and its exact approval grants."""
+        """Bind the manager to one task, workspace and exact approval grants."""
         self.task_id = task_id
+        self.workspace = str(workspace or "").strip() or None
         self.granted_fingerprints = set(granted_fingerprints or ())
 
     def add_config(self, config: MCPServerConfig) -> None:
@@ -733,6 +752,7 @@ class MCPManager:
                         command=config.command,
                         args=list(config.args),
                         env={**_base_stdio_env(), **config.env},
+                        cwd=self.workspace,
                     )
                     read, write = await stack.enter_async_context(stdio_client(params))
                 else:
@@ -1007,6 +1027,7 @@ class MCPManager:
                 status="running",
                 started_at=time.time(),
                 task_id=self.task_id,
+                workspace=self.workspace,
             )
             try:
                 if not managed.connected or managed.session is None:
@@ -1021,7 +1042,7 @@ class MCPManager:
                 except jsonschema.ValidationError as exc:
                     raise MCPError("mcp_schema_validation_failed", redact(exc.message)) from exc
 
-                fingerprint = action_fingerprint(self.task_id, server_id, tool_name, args)
+                fingerprint = action_fingerprint(self.task_id, server_id, tool_name, args, self.workspace)
                 record.policy_decision = tool.policy_class
                 if tool.policy_class != POLICY_ALLOWED and fingerprint not in self.granted_fingerprints:
                     record.status = "blocked"
@@ -1107,10 +1128,11 @@ def configure_manager(
     task_id: Optional[str] = None,
     configs: Optional[Sequence[Dict[str, Any]]] = None,
     granted_fingerprints: Optional[Sequence[str]] = None,
+    workspace: Optional[str] = None,
 ) -> MCPManager:
     """Reset the process-wide manager for one task submission."""
     global mcp_manager
-    mcp_manager = MCPManager(task_id, set(granted_fingerprints or ()))
+    mcp_manager = MCPManager(task_id, set(granted_fingerprints or ()), workspace=workspace)
     for raw in configs or []:
         mcp_manager.add_config(MCPServerConfig.from_dict(raw))
     return mcp_manager

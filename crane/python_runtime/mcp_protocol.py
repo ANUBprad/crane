@@ -69,6 +69,7 @@ class MCPProtocolRuntime:
                 task_id=payload.get("task_id"),
                 configs=servers,
                 granted_fingerprints=[str(item) for item in approvals],
+                workspace=payload.get("workspace"),
             )
             return {"servers": target.server_states()}
 
@@ -118,6 +119,7 @@ class MCPProtocolRuntime:
                 task_id=payload.get("task_id"),
                 granted_fingerprints=[str(item) for item in (grants or [])]
                 if isinstance(grants, list) else None,
+                workspace=payload.get("workspace"),
             )
             record = await manager.invoke(server_id, tool_name, arguments)
             return {"invocation": self._server_payload(record)}

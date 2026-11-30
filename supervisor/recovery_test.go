@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,37 @@ func TestRuntimeCrashWithoutCompletionEvidenceFailsConservatively(t *testing.T) 
 	}
 	if state["pending_operation"] == nil {
 		t.Fatal("unproven pending operation was removed from the checkpoint")
+	}
+}
+
+func TestQueuedTaskRecoveryRestoresDurableWorkspace(t *testing.T) {
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, store := newHelperSupervisor(t, "workspace-echo")
+	taskID := "queued-workspace-recovery"
+	if _, err := store.CreateTaskWithWorkspace(taskID, "queued", "inspect the authorized project", project); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	record := waitForStatusTimeout(t, store, taskID, "succeeded", 20*time.Second)
+	if record.Workspace != project {
+		t.Fatalf("persisted workspace = %q, want %q", record.Workspace, project)
+	}
+	var result map[string]string
+	if err := json.Unmarshal([]byte(record.Result), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["workspace"] != project {
+		t.Fatalf("runtime received workspace %q, want %q", result["workspace"], project)
+	}
+	if types := eventTypes(t, store, taskID); !containsEvent(types, "recovery_queued") {
+		t.Fatalf("queued task was not recovered: %#v", types)
 	}
 }
 

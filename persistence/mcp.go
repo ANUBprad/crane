@@ -158,8 +158,9 @@ func RedactedJSON(value any) json.RawMessage {
 
 // ApprovalFingerprint produces the exact-action digest shared with Python.
 // The task context is part of the fingerprint so approvals cannot be reused
-// across unrelated tasks.
-func ApprovalFingerprint(taskID, serverID, toolName string, arguments any) string {
+// across unrelated tasks. An optional workspace binds consequential actions to
+// the authorized project directory as well.
+func ApprovalFingerprint(taskID, serverID, toolName string, arguments any, authorizedWorkspace ...string) string {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		taskID = "mcp-daemon"
@@ -169,6 +170,9 @@ func ApprovalFingerprint(taskID, serverID, toolName string, arguments any) strin
 		"server_id": serverID,
 		"tool_name": toolName,
 		"arguments": RedactMCPValue(arguments),
+	}
+	if len(authorizedWorkspace) > 0 && strings.TrimSpace(authorizedWorkspace[0]) != "" {
+		payload["workspace"] = strings.TrimSpace(authorizedWorkspace[0])
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {

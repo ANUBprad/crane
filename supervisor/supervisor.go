@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"crane/internal/runtimeenv"
+	workspacepath "crane/internal/workspace"
 	"crane/mcpruntime"
 	"crane/persistence"
 	"crane/python_protocol"
@@ -335,10 +336,17 @@ func (s *Supervisor) AdmitTaskWithContext(id, input string, conversationID strin
 	if len(conversationMessages) > 200 {
 		return persistence.TaskRecord{}, ErrTaskNotAdmittable
 	}
-	if _, err := s.store.CreateTask(id, "queued", input); err != nil {
+	workspace = strings.TrimSpace(workspace)
+	if workspace != "" {
+		canonical, err := workspacepath.Validate(workspace)
+		if err != nil {
+			return persistence.TaskRecord{}, fmt.Errorf("%w: %v", ErrTaskNotAdmittable, err)
+		}
+		workspace = canonical
+	}
+	if _, err := s.store.CreateTaskWithWorkspace(id, "queued", input, workspace); err != nil {
 		return persistence.TaskRecord{}, err
 	}
-	workspace = strings.TrimSpace(workspace)
 	if conversationID != "" || len(conversationMessages) > 0 || workspace != "" {
 		s.activeMu.Lock()
 		s.taskContexts[id] = taskContext{
@@ -442,7 +450,7 @@ func (s *Supervisor) recordMCPApprovalRequest(taskID string, result *python_prot
 	if result.Status != "blocked" || result.PolicyDecision != "approval_required" {
 		return
 	}
-	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments))
+	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments), s.taskWorkspace(taskID))
 	if fingerprint == "" {
 		return
 	}
@@ -501,7 +509,7 @@ func (s *Supervisor) consumeGrantForToolResult(taskID string, result *python_pro
 	if result.Status == "blocked" || result.PolicyDecision == "allowed" {
 		return
 	}
-	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments))
+	fingerprint := persistence.ApprovalFingerprint(taskID, result.ServerID, result.ToolName, toolResultArguments(result.Arguments), s.taskWorkspace(taskID))
 	if fingerprint == "" {
 		return
 	}
@@ -860,6 +868,9 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 	s.activeMu.Lock()
 	ctxMeta := s.taskContexts[id]
 	s.activeMu.Unlock()
+	if ctxMeta.Workspace == "" {
+		ctxMeta.Workspace = s.taskWorkspace(id)
+	}
 	submission := python_protocol.TaskSubmission{
 		Message:              python_protocol.Message{Version: python_protocol.ProtocolVersion, Type: python_protocol.TypeTaskSubmission},
 		TaskID:               id,
@@ -1018,10 +1029,32 @@ func boundedRuntimeExitReason(err error) string {
 // restoreTaskContext rebuilds conversation and workspace context after a
 // supervisor or runtime restart. Persisted conversation messages remain the
 // durable source; in-memory context is only a bounded cache.
+func (s *Supervisor) taskWorkspace(id string) string {
+	if s == nil || s.store == nil {
+		return ""
+	}
+	s.activeMu.Lock()
+	workspace := s.taskContexts[id].Workspace
+	s.activeMu.Unlock()
+	if workspace != "" {
+		return workspace
+	}
+	record, err := s.store.GetTaskRecord(id)
+	if err != nil {
+		return ""
+	}
+	return record.Workspace
+}
+
 func (s *Supervisor) restoreTaskContext(id string, checkpoint []byte) {
 	s.activeMu.Lock()
 	ctx := s.taskContexts[id]
 	s.activeMu.Unlock()
+	// The durable task record is authoritative after a restart. The checkpoint
+	// remains a compatibility source for tasks admitted by older builds.
+	if record, err := s.store.GetTaskRecord(id); err == nil && record.Workspace != "" {
+		ctx.Workspace = record.Workspace
+	}
 	var state map[string]any
 	if len(checkpoint) > 0 && json.Unmarshal(checkpoint, &state) == nil {
 		if ctx.ConversationID == "" {
@@ -1313,6 +1346,9 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 				continue
 			}
 			s.emitEvent(record.ID, "recovery_queued", map[string]any{"status": "starting"})
+			// Queued tasks can be interrupted before their first checkpoint.
+			// Restore from the durable task record so the workspace survives.
+			s.restoreTaskContext(record.ID, nil)
 			s.enqueue(record.ID, input, nil, false)
 		case "starting", "running":
 			checkpoint, ok := s.store.GetLatestTaskState(record.ID)
@@ -1375,10 +1411,8 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 			_ = s.finalize(record.ID, "failed", `{"code":"cancellation_unconfirmed"}`,
 				"cancellation outcome could not be confirmed after restart", nil)
 		case "waiting_approval":
-			checkpoint, hasCheckpoint := s.store.GetLatestTaskState(record.ID)
-			if hasCheckpoint {
-				s.restoreTaskContext(record.ID, checkpoint)
-			}
+			checkpoint, _ := s.store.GetLatestTaskState(record.ID)
+			s.restoreTaskContext(record.ID, checkpoint)
 			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "approval_required"})
 		}
 	}
