@@ -551,6 +551,18 @@ class ApprovalStateConsistencyTests(unittest.TestCase):
         self.assertNotEqual(checkpoint.get("execution_status"), "waiting_for_approval")
         self.assertIn(checkpoint.get("state"), {"succeeded"})
 
+    def test_verify_rejects_completed_tool_step_without_invocation_evidence(self) -> None:
+        state, step = self._state_with_step("missing-evidence")
+        step.status = "completed"
+        state.plan = [step]
+        state.tool_outputs = []
+        with mock.patch.object(workflow_engine, "_event"), \
+             mock.patch.object(workflow_engine, "_persist_task_state"):
+            checkpoint = asyncio.run(workflow_engine.node_verify(workflow_engine.state_to_checkpoint(state)))
+        self.assertEqual(checkpoint.get("state"), "failed")
+        self.assertNotEqual(checkpoint.get("execution_status"), "fully_completed")
+        self.assertIn("lack successful invocation evidence", checkpoint.get("failure_reason") or "")
+
 
 def protocol_json(value: Any) -> str:
     import json

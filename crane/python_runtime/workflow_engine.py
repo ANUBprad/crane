@@ -473,7 +473,8 @@ def _best_tool_for_intent(
             continue
         tool_tokens = _word_tokens(descriptor)
         score = 1 + len(objective_tokens & tool_tokens)
-        if require_distinct_server and str(tool.get("server_id") or "") in used_servers:
+        server_id = str(tool.get("server_id") or "")
+        if require_distinct_server and server_id and server_id in used_servers:
             score -= 100
         annotations = tool.get("annotations")
         read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
@@ -549,7 +550,9 @@ def _capability_plan(objective: str, tools_by_name: Dict[str, Dict[str, Any]]) -
         )
         steps.append(step)
         used_tools.add(name)
-        used_servers.add(str(tool.get("server_id") or ""))
+        server_id = str(tool.get("server_id") or "")
+        if server_id:
+            used_servers.add(server_id)
         if len(steps) >= MAX_EXECUTION_STEPS - 1:
             break
     if not steps:
@@ -637,6 +640,70 @@ def _plan_requires_clarification(plan: List[PlanStep]) -> Optional[str]:
                 f"Which connected service capability should be used to {step.description.rstrip('.')}?"
             )
     return None
+
+
+def _objective_intents(objective: str) -> List[str]:
+    """Extract distinct outcome verbs from the user's own wording."""
+    intents: List[str] = []
+    for clause in _split_objective_clauses(objective):
+        scores = _intent_scores(clause)
+        if not any(scores.values()):
+            continue
+        intent = max(scores, key=lambda key: scores[key])
+        if intent not in intents:
+            intents.append(intent)
+    return intents
+
+
+def _plan_covers_objective(
+    plan: List[PlanStep],
+    objective: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> bool:
+    """A model plan is usable only when every requested outcome is represented."""
+    required = _objective_intents(objective)
+    if not required:
+        return True
+    covered = {
+        intent
+        for step in plan
+        for intent in (step.required_capabilities or [])
+        if intent in required and any(
+            tool in tools_by_name for tool in (step.required_tools or [])
+        )
+    }
+    return set(required).issubset(covered)
+
+
+def _tool_evidence_error(
+    state: WorkflowState,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> Optional[str]:
+    """Refuse to call a task complete when a tool step has no real invocation."""
+    missing: List[str] = []
+    for step in state.plan:
+        if step.status != "completed" or not step.required_tools:
+            continue
+        expected: set[str] = set()
+        for name in step.required_tools:
+            tool = tools_by_name.get(name) or {}
+            expected.add(name)
+            expected.add(str(tool.get("model_name") or name))
+            raw_name = str(tool.get("name") or name)
+            expected.add(raw_name)
+            server_id = str(tool.get("server_id") or "")
+            if server_id:
+                expected.add(f"{server_id}.{raw_name}")
+        verified = any(
+            str(item.get("status") or "").lower() == "succeeded"
+            and str(item.get("tool_name") or "") in expected
+            for item in state.tool_outputs
+        )
+        if not verified:
+            missing.append(step.step_id)
+    if not missing:
+        return None
+    return "Completed tool steps lack successful invocation evidence: " + ", ".join(missing)
 
 
 def _find_tool(manager: Optional[MCPManager], name: str) -> Optional[Dict[str, Any]]:
@@ -1488,7 +1555,11 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
         plan: List[PlanStep] = []
         if model_plan:
             plan, ambiguous = _ground_plan_tools(model_plan, state.objective, tools_by_name)
-            if ambiguous or not any(step.required_tools for step in plan):
+            covers = _plan_covers_objective(plan, state.objective, tools_by_name)
+            if ambiguous or not covers or not any(step.required_tools for step in plan):
+                _event(state.task_id, "plan_model_rejected", {
+                    "reason": "ambiguous" if ambiguous else "incomplete_outcome_coverage" if not covers else "no_tools",
+                })
                 plan = _capability_plan(state.objective, tools_by_name)
         else:
             plan = _capability_plan(state.objective, tools_by_name)
@@ -3380,12 +3451,24 @@ async def node_verify(raw: Dict[str, Any]) -> Dict[str, Any]:
         # verify objective with evidence
         has_evidence = bool(state.tool_outputs) or bool(state.evaluation_results)
         generation_evidence_error = None
+        tool_evidence_error = None
         if _is_generation_task(state):
             generation_evidence_error = _generation_evidence_error(state)
             if generation_evidence_error:
                 has_evidence = False
+        else:
+            tool_evidence_error = _tool_evidence_error(state, _tool_index(_get_manager(state.task_id)))
+            if tool_evidence_error:
+                has_evidence = False
         if generation_evidence_error:
             _mark_terminal(state, ExecutionStatus.FAILED, "Generation could not be verified", generation_evidence_error)
+        elif tool_evidence_error:
+            _mark_terminal(
+                state,
+                ExecutionStatus.PARTIALLY_COMPLETED if state.completed_steps else ExecutionStatus.FAILED,
+                "Objective could not be verified",
+                tool_evidence_error,
+            )
         elif not has_evidence and selected_provider() == "local" and any(s.required_tools for s in state.plan):
             _mark_terminal(state, ExecutionStatus.FAILED, "No verified evidence was produced", "Local mode could not execute required tools")
         else:

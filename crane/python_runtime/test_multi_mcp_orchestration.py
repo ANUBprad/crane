@@ -157,6 +157,34 @@ class ToolNamespaceTests(unittest.TestCase):
         self.assertTrue(tool_steps[-1].approval_required)
         self.assertIsNone(workflow_engine._plan_requires_clarification(plan))
 
+    def test_incomplete_model_plan_is_rejected_before_execution(self) -> None:
+        tools = {
+            "source_get_record": {
+                "model_name": "source_get_record", "name": "get_record", "server_id": "source",
+                "description": "Retrieve a stored record and its current value.",
+                "annotations": {"readOnlyHint": True}, "policy_class": "allowed",
+            },
+            "sink_submit_value": {
+                "model_name": "sink_submit_value", "name": "submit_value", "server_id": "sink",
+                "description": "Submit a value to the connected service.",
+                "annotations": {}, "policy_class": "approval_required",
+            },
+        }
+        objective = (
+            "Retrieve a record from one connected service, "
+            "then submit that exact value to another connected service."
+        )
+        incomplete = [
+            make_step("retrieve", "Retrieve the stored record.", ["source_get_record"]),
+            make_step("respond", "Summarize the retrieved value."),
+        ]
+        incomplete[0].required_capabilities = ["retrieve"]
+
+        self.assertFalse(workflow_engine._plan_covers_objective(incomplete, objective, tools))
+
+        capability_plan = workflow_engine._capability_plan(objective, tools)
+        self.assertTrue(workflow_engine._plan_covers_objective(capability_plan, objective, tools))
+
     def test_model_plan_tools_are_grounded_in_available_metadata(self) -> None:
         tools = {
             "source_get_record": {
