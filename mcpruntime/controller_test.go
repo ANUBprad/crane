@@ -74,6 +74,69 @@ func enableBuiltinForTest(t *testing.T, store *persistence.Store, controller *Co
 	}
 }
 
+func TestEnsureBuiltinServerSeedsAbsoluteEntryPath(t *testing.T) {
+	root := controllerTestRoot(t)
+	entry, err := filepath.Abs(filepath.Join(root, "crane", "mcp_runtime", "builtin_entry.py"))
+	if err != nil {
+		t.Fatalf("Abs() error = %v", err)
+	}
+	want := filepath.ToSlash(entry)
+	store := newControllerStore(t)
+	controller := New(store, Config{PythonHome: root})
+
+	controller.ensureBuiltinServer()
+
+	record, err := store.GetMCPServer("crane-builtin")
+	if err != nil {
+		t.Fatalf("GetMCPServer(crane-builtin) error = %v", err)
+	}
+	if len(record.Args) != 1 || record.Args[0] != want {
+		t.Fatalf("built-in args = %#v, want [%q]", record.Args, want)
+	}
+	if record.Enabled {
+		t.Fatal("built-in server must remain disabled until explicitly enabled")
+	}
+}
+
+func TestEnsureBuiltinServerRepairsLegacyRelativeEntryPath(t *testing.T) {
+	root := controllerTestRoot(t)
+	entry, err := filepath.Abs(filepath.Join(root, "crane", "mcp_runtime", "builtin_entry.py"))
+	if err != nil {
+		t.Fatalf("Abs() error = %v", err)
+	}
+	want := filepath.ToSlash(entry)
+	store := newControllerStore(t)
+	legacy := persistence.MCPServerRecord{
+		ID:                       "crane-builtin",
+		Name:                     "CRANE Built-in Tools",
+		Transport:                "stdio",
+		Command:                  "python",
+		Args:                     []string{filepath.ToSlash(filepath.Join("crane", "mcp_runtime", "builtin_entry.py"))},
+		Env:                      map[string]string{},
+		Enabled:                  true,
+		ConnectTimeoutSeconds:    10,
+		InvocationTimeoutSeconds: 60,
+		Status:                   "registered",
+	}
+	if err := store.UpsertMCPServer(legacy); err != nil {
+		t.Fatalf("seed legacy built-in server: %v", err)
+	}
+	controller := New(store, Config{PythonHome: root})
+
+	controller.ensureBuiltinServer()
+
+	record, err := store.GetMCPServer("crane-builtin")
+	if err != nil {
+		t.Fatalf("GetMCPServer(crane-builtin) error = %v", err)
+	}
+	if len(record.Args) != 1 || record.Args[0] != want {
+		t.Fatalf("repaired built-in args = %#v, want [%q]", record.Args, want)
+	}
+	if !record.Enabled {
+		t.Fatal("repair must preserve the user's explicit enable decision")
+	}
+}
+
 func invocationText(t *testing.T, result InvokeResult) string {
 	t.Helper()
 	invocation := result.Invocation

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -225,7 +226,24 @@ func (c *Controller) Start() error {
 
 func (c *Controller) ensureBuiltinServer() {
 	const builtinID = "crane-builtin"
-	if _, err := c.store.GetMCPServer(builtinID); err == nil {
+	entry := c.builtinEntryArg()
+	record, err := c.store.GetMCPServer(builtinID)
+	switch {
+	case err == nil:
+		// The Go-owned MCP daemon starts in the private runtime app home, but
+		// task children launch this stdio server with the authorized workspace
+		// as their working directory. Repair records seeded by older releases
+		// so both process boundaries use the same installed entry script.
+		if !filepath.IsAbs(entry) || (len(record.Args) == 1 && record.Args[0] == entry) {
+			return
+		}
+		record.Args = []string{entry}
+		if err := c.store.UpsertMCPServer(record); err != nil {
+			fmt.Fprintln(os.Stderr, "CRANE MCP: failed to repair built-in MCP server:", err)
+		}
+		return
+	case !errors.Is(err, persistence.ErrMCPServerNotFound):
+		fmt.Fprintln(os.Stderr, "CRANE MCP: failed to inspect built-in MCP server:", err)
 		return
 	}
 	// Launch the trusted entry script through the ordinary allowlisted Python
@@ -236,7 +254,7 @@ func (c *Controller) ensureBuiltinServer() {
 		Name:      "CRANE Built-in Tools",
 		Transport: "stdio",
 		Command:   "python",
-		Args:      []string{filepath.ToSlash(filepath.Join("crane", "mcp_runtime", "builtin_entry.py"))},
+		Args:      []string{entry},
 		Env:       map[string]string{},
 		// Built-in tools include network access and code execution. They are
 		// available for explicit invocation but must not be silently enabled
@@ -249,6 +267,33 @@ func (c *Controller) ensureBuiltinServer() {
 	if err := c.store.UpsertMCPServer(rec); err != nil {
 		fmt.Fprintln(os.Stderr, "CRANE MCP: failed to seed built-in MCP server:", err)
 	}
+}
+
+// builtinEntryArg resolves the trusted stdio entry script against the private
+// runtime app home. The Go MCP daemon and task Python processes have different
+// working directories, so an absolute script path is required once a runtime
+// home is known.
+func (c *Controller) builtinEntryArg() string {
+	relative := filepath.ToSlash(filepath.Join("crane", "mcp_runtime", "builtin_entry.py"))
+	candidates := []string{c.cfg.PythonHome}
+	if c.cfg.PythonPath != "" {
+		pythonDir := filepath.Dir(c.cfg.PythonPath)
+		candidates = append(candidates, filepath.Join(pythonDir, "..", "app"))
+	}
+	candidates = append(candidates, runtimeenv.Discover().Home)
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate) == "" {
+			continue
+		}
+		path, err := filepath.Abs(filepath.Join(candidate, "crane", "mcp_runtime", "builtin_entry.py"))
+		if err != nil {
+			continue
+		}
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return filepath.ToSlash(path)
+		}
+	}
+	return relative
 }
 
 func (c *Controller) recoverServers() error {
