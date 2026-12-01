@@ -618,6 +618,56 @@ def _parse_tool_arguments(value: Any) -> Dict[str, Any]:
     raise ValueError("tool arguments must be an object")
 
 
+def _repair_malformed_run_python_tool_call(text: str) -> Optional[Dict[str, Any]]:
+    """Recover a malformed run_python tool call emitted as plain content.
+
+    Small local models sometimes emit valid-looking JSON except for unescaped
+    quotes inside the ``code`` string. Accept only the narrow run_python shape
+    observed in the wild: a single tool object whose code can be extracted from
+    the known envelope. The recovered call still goes through normal tool
+    resolution, argument normalization, and MCP approval/policy checks.
+    """
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if "run_python" not in stripped or '"code"' not in stripped:
+        return None
+
+    name_match = re.search(r'"(?:name|tool|tool_name)"\s*:\s*"([^"]*run_python[^"]*)"', stripped)
+    code_match = re.search(r'"code"\s*:\s*"', stripped, re.DOTALL)
+    if not name_match or not code_match:
+        return None
+
+    code_start = code_match.end()
+    tail_match = re.search(
+        r'"\s*,\s*"timeout_seconds"\s*:\s*"?([0-9]+)"?\s*}\s*}\s*$',
+        stripped[code_start:],
+        re.DOTALL,
+    )
+    if tail_match:
+        code_raw = stripped[code_start:code_start + tail_match.start()]
+        timeout: Any = tail_match.group(1)
+    else:
+        end_match = re.search(r'"\s*}\s*}\s*$', stripped[code_start:], re.DOTALL)
+        if not end_match:
+            return None
+        code_raw = stripped[code_start:code_start + end_match.start()]
+        timeout = None
+
+    try:
+        code = bytes(code_raw, "utf-8").decode("unicode_escape")
+    except Exception:  # noqa: BLE001 - keep malformed content on the normal failure path
+        code = code_raw.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+    args: Dict[str, Any] = {"code": code}
+    if timeout is not None:
+        args["timeout_seconds"] = timeout
+    return {
+        "id": None,
+        "name": name_match.group(1).strip(),
+        "args": args,
+    }
+
+
 def _extract_embedded_tool_call(text: str) -> Optional[Dict[str, Any]]:
     """Recover one tool call a small model emitted as plain JSON content.
 
@@ -633,7 +683,7 @@ def _extract_embedded_tool_call(text: str) -> Optional[Dict[str, Any]]:
     while True:
         index = text.find("{", start)
         if index < 0:
-            return None
+            return _repair_malformed_run_python_tool_call(text)
         try:
             candidate, end = decoder.raw_decode(text[index:])
         except ValueError:

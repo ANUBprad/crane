@@ -448,6 +448,31 @@ class ProviderToolLoopTests(unittest.TestCase):
         self.assertEqual(result["tool_calls"][0]["status"], "succeeded")
         self.assertEqual(result["tool_calls"][0]["arguments"], {"value": "CONTENT_CALL"})
 
+    def test_malformed_run_python_content_tool_call_is_recovered(self) -> None:
+        tool = FakeTool("crane_builtin_run_python", {"status": "succeeded"}, args_schema={
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "timeout_seconds": {"type": "integer"},
+            },
+        })
+        malformed = (
+            '{"name": "crane_builtin_run_python", "parameters": {"code": "p=__import__("pathlib").Path(\\"C:/crane-acceptance/project-python/calc.py\\")\\\\n'
+            's=p.read_text(encoding=\\"utf-8\\")\\\\n'
+            'p.write_text(s.replace(\\"return left - right\\",\\"return left + right\\",1),encoding=\\"utf-8\\",newline=chr(10))\\\\n'
+            'import sys,unittest\\\\n'
+            'sys.path.insert(0,\\"C:/crane-acceptance/project-python\\")\\\\n'
+            'import test_calc\\\\n'
+            'r=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(test_calc))\\\\n'
+            'raise SystemExit(0 if r.wasSuccessful() else 1)", "timeout_seconds": "300"}}'
+        )
+        result, _ = self.run_loop([FakeToolResponse(content=malformed), FakeToolResponse("done")], [tool])
+
+        self.assertEqual(len(tool.calls), 1)
+        self.assertIn('Path("C:/crane-acceptance/project-python/calc.py")', tool.calls[0]["code"])
+        self.assertEqual(tool.calls[0]["timeout_seconds"], 300)
+        self.assertEqual(result["tool_calls"][0]["status"], "succeeded")
+
     def test_additional_kwargs_tool_calls_are_parsed(self) -> None:
         tool = FakeTool("probe_tool_probe", {"ok": True})
         responses = [
