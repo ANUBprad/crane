@@ -672,6 +672,33 @@ def _coerce_schema_value(value: Any, schema: Dict[str, Any]) -> Any:
     return value
 
 
+_RUN_PYTHON_CODE_MARKER_RE = re.compile(
+    r"^\s*---BEGIN\s+[A-Z ]*CODE---\s*\n(?P<code>.*?)(?:\n)?\s*---END\s+[A-Z ]*CODE---\s*$",
+    re.DOTALL,
+)
+
+
+def _normalize_run_python_code(value: Any) -> Any:
+    """Strip accidental transport markers from local-model run_python code.
+
+    Small local models sometimes echo prompt markers or a leading language tag.
+    Removing only these unambiguous wrappers preserves the intended code while
+    preventing avoidable syntax failures.
+    """
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    match = _RUN_PYTHON_CODE_MARKER_RE.match(text)
+    if match:
+        text = match.group("code").strip("\n")
+    else:
+        # Some models include a leading language tag before the code block.
+        lines = text.splitlines()
+        if lines and lines[0].strip().lower() in {"python", "py", "python3"}:
+            text = "\n".join(lines[1:]).lstrip("\n")
+    return text
+
+
 def _coerce_tool_arguments(arguments: Dict[str, Any], tool: Any) -> Dict[str, Any]:
     """Normalize local-model tool arguments to the tool's declared schema.
 
@@ -680,12 +707,16 @@ def _coerce_tool_arguments(arguments: Dict[str, Any], tool: Any) -> Dict[str, An
     invalid input still reaches schema validation and is reported as a failure.
     """
     schema = _tool_json_schema(tool)
+    tool_name = str(getattr(tool, "name", "") or "")
+    is_run_python = tool_name == "run_python" or tool_name.endswith("_run_python")
+    normalized = dict(arguments)
+    if is_run_python and "code" in normalized:
+        normalized["code"] = _normalize_run_python_code(normalized.get("code"))
     if not schema:
-        return dict(arguments)
+        return normalized
     properties = schema.get("properties")
     if not isinstance(properties, dict):
-        return dict(arguments)
-    normalized = dict(arguments)
+        return normalized
     for key, value in normalized.items():
         property_schema = properties.get(key)
         if isinstance(property_schema, dict):
@@ -780,7 +811,9 @@ async def _invoke_ollama_with_tools(
     default_system = (
         "You are CRANE, a headless execution agent. Use the provided MCP tools "
         "when a task requires a tool action. When a tool is used, base the final "
-        "answer on its actual returned content and do not claim unperformed effects."
+        "answer on its actual returned content and do not claim unperformed effects. "
+        "When calling run_python, pass `code` as valid Python source with real newlines; "
+        "do not include markdown fences, language tags, or BEGIN/END marker lines inside the code argument."
     )
     prompt = system_prompt.strip() or default_system
     convo: List[Any] = _build_messages(user_input, system_prompt=prompt, messages=messages)

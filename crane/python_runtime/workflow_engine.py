@@ -1905,6 +1905,11 @@ async def _invoke_model_for_step(state: WorkflowState, step: PlanStep, manager: 
     ]
     if allowed_names:
         step_prompt += f"\nAllowed tools for this step: {', '.join(allowed_names)}"
+    if any(name.endswith("run_python") for name in allowed_names):
+        step_prompt += (
+            "\nFor run_python, the code argument must be valid Python source with real newlines. "
+            "Do not put markdown fences, language tags, or BEGIN/END markers inside the argument."
+        )
     prior_evidence = _prior_tool_evidence(state)
     if prior_evidence:
         step_prompt += (

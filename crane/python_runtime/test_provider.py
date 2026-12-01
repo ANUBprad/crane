@@ -641,5 +641,27 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(any(issue["code"] == "model_not_found" for issue in report["issues"]))
 
 
+class ToolArgumentNormalizationTests(unittest.TestCase):
+    def test_run_python_code_markers_are_stripped(self) -> None:
+        class _Tool:
+            name = "crane_builtin_run_python"
+            args = {"code": {"type": "string"}, "timeout_seconds": {"type": "integer"}}
+
+        args = provider._coerce_tool_arguments(
+            {"code": "---BEGIN REPAIR CODE---\nprint('ok')\n---END REPAIR CODE---", "timeout_seconds": "30"},
+            _Tool(),
+        )
+        self.assertEqual(args["code"], "print('ok')")
+        self.assertEqual(args["timeout_seconds"], 30)
+
+    def test_run_python_leading_language_tag_is_stripped(self) -> None:
+        class _Tool:
+            name = "run_python"
+            args = {"code": {"type": "string"}}
+
+        args = provider._coerce_tool_arguments({"code": "python\nprint('ok')\n"}, _Tool())
+        self.assertEqual(args["code"], "print('ok')")
+
+
 if __name__ == "__main__":
     unittest.main()
