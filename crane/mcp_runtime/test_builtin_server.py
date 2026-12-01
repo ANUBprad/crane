@@ -1,8 +1,10 @@
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from crane.mcp_runtime.builtin_server import (
     MAX_CODE_OUTPUT,
@@ -28,6 +30,24 @@ class BuiltinServerTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         self.assertIn("ok", result["stdout"])
         self.assertFalse(result["timed_out"])
+
+    def test_run_python_preserves_toolchain_home_locations(self) -> None:
+        # Language toolchains such as Go resolve their build cache and module
+        # state from these locations. They are paths, not credentials, and the
+        # validation runner already passes them through.
+        with mock.patch.dict(os.environ, {
+            "LOCALAPPDATA": r"C:\Users\tester\AppData\Local",
+            "USERPROFILE": r"C:\Users\tester",
+        }):
+            result = json.loads(run_python(
+                "import os\n"
+                "print(os.environ.get('LOCALAPPDATA'))\n"
+                "print(os.environ.get('USERPROFILE'))",
+                timeout_seconds=10,
+            ))
+        self.assertEqual(result["status"], "succeeded")
+        self.assertIn(r"C:\Users\tester\AppData\Local", result["stdout"])
+        self.assertIn(r"C:\Users\tester", result["stdout"])
 
     def test_run_python_non_zero_exit_is_failure(self) -> None:
         result = json.loads(run_python("import sys\nprint('before-exit')\nsys.exit(3)", timeout_seconds=10))

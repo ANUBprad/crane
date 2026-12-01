@@ -343,14 +343,30 @@ def run_python(code: str, timeout_seconds: int = DEFAULT_CODE_TIMEOUT) -> str:
         script = os.path.join(td, "snippet.py")
         with open(script, "w", encoding="utf-8") as f:
             f.write(source)
+        # Keep the child environment small, but preserve the locations the
+        # standard language toolchains use for caches and per-user state.
+        # Without these, commands such as `go test` cannot locate their build
+        # cache even though the executable is on PATH.
         env = {
-            "PATH": os.environ.get("PATH", ""),
-            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            key: os.environ[key]
+            for key in (
+                "PATH",
+                "SYSTEMROOT",
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "LANG",
+                "LC_ALL",
+            )
+            if key in os.environ
+        }
+        env.update({
             "TEMP": td,
             "TMP": td,
             "PYTHONIOENCODING": "utf-8",
             "PYTHONNOUSERSITE": "1",
-        }
+        })
         popen_kwargs: Dict[str, Any] = {}
         if _is_windows():
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
