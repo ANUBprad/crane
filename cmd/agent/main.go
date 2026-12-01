@@ -468,11 +468,15 @@ func runSupervisorStatus(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// The local API probe includes a real Python runtime health check, which can
+	// take several seconds on a cold packaged install. Keep this deadline above
+	// the supervisor's bounded probe instead of racing it and reporting a live
+	// supervisor as stopped.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	health, err := client.Health(ctx)
 	if err != nil {
-		return errors.New("CRANE supervisor is not running; run `crane start`")
+		return errors.New("CRANE supervisor is not running or did not respond to the health probe; run `crane start`")
 	}
 	if mode == outputJSON {
 		emitJSONLine(stdout, health)
