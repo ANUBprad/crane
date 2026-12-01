@@ -165,7 +165,16 @@ function Assert-NoReparsePoints([string]$path) {
 function Remove-KnownDirectory([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
     Assert-NoReparsePoints $path
-    Remove-Item -LiteralPath $path -Recurse -Force
+    try {
+        # The .NET recursive delete avoids PowerShell provider overhead for the
+        # thousands of files in the packaged Python runtime.
+        [IO.Directory]::Delete($path, $true)
+    }
+    catch {
+        # Preserve the previous behavior for read-only files and transient
+        # shell provider errors; real failures still surface here.
+        Remove-Item -LiteralPath $path -Recurse -Force
+    }
 }
 
 function Remove-KnownFile([string]$path) {
