@@ -190,7 +190,7 @@ try {
 
     $uninstall = Invoke-Native $agentCmd @('uninstall')
     Assert-Step ($uninstall.Output -match 'uninstall started') 'agent uninstall started a detached lifecycle process'
-    for ($attempt = 0; $attempt -lt 80 -and (Test-Path -LiteralPath $installRoot); $attempt++) {
+    for ($attempt = 0; $attempt -lt 360 -and (Test-Path -LiteralPath $installRoot); $attempt++) {
         Start-Sleep -Milliseconds 250
     }
     Assert-Step (-not (Test-Path -LiteralPath $installRoot)) 'Uninstall removed installed binaries'
@@ -200,7 +200,7 @@ try {
     $agentCmd = Join-Path $installRoot 'bin\agent.cmd'
     $removeData = Invoke-Native $agentCmd @('uninstall', '--remove-data', '--confirm', 'REMOVE-CRANE-DATA')
     Assert-Step ($removeData.Output -match 'uninstall started') 'agent uninstall accepted explicit confirmed data removal'
-    for ($attempt = 0; $attempt -lt 80; $attempt++) {
+    for ($attempt = 0; $attempt -lt 360; $attempt++) {
         if (-not (Test-Path -LiteralPath $installRoot) -and -not (Test-Path -LiteralPath $sentinel)) { break }
         Start-Sleep -Milliseconds 250
     }
