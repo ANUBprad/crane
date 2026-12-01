@@ -410,6 +410,54 @@ func TestDefaultStartTimeoutIsColdStartSafe(t *testing.T) {
 	}
 }
 
+func TestControllerRepeatedBlockedInvocationReturnsPersistedApprovalID(t *testing.T) {
+	root := controllerTestRoot(t)
+	python := controllerPython(t)
+	t.Setenv("CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node,"+python)
+	store := newControllerStore(t)
+	controller := startController(t, store, root)
+	server := persistence.MCPServerRecord{
+		ID:                       "approval-dedupe-test",
+		Name:                     "Approval Dedupe Test",
+		Transport:                "stdio",
+		Command:                  python,
+		Args:                     []string{filepath.Join(root, "crane", "mcp_runtime", "test_server.py")},
+		Enabled:                  true,
+		ConnectTimeoutSeconds:    10,
+		InvocationTimeoutSeconds: 30,
+	}
+	if err := controller.AddServer(server); err != nil {
+		t.Fatalf("AddServer() error = %v", err)
+	}
+	if err := controller.Connect(server.ID); err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+
+	arguments := map[string]any{"record_id": "rec-dedupe"}
+	first, err := controller.Invoke(server.ID, "delete_test_record", arguments)
+	if err != nil {
+		t.Fatalf("first Invoke() error = %v", err)
+	}
+	second, err := controller.Invoke(server.ID, "delete_test_record", arguments)
+	if err != nil {
+		t.Fatalf("second Invoke() error = %v", err)
+	}
+	if first.ApprovalRequestID == "" || first.ApprovalRequestID != second.ApprovalRequestID {
+		t.Fatalf("approval IDs = %q, %q; want the same persisted ID", first.ApprovalRequestID, second.ApprovalRequestID)
+	}
+	decision, err := controller.DecideApproval(second.ApprovalRequestID, "granted", "test-user")
+	if err != nil || decision.Status != "granted" {
+		t.Fatalf("DecideApproval() = %#v, %v", decision, err)
+	}
+	allowed, err := controller.Invoke(server.ID, "delete_test_record", arguments)
+	if err != nil {
+		t.Fatalf("approved Invoke() error = %v", err)
+	}
+	if text := invocationText(t, allowed); !strings.Contains(text, "rec-dedupe") {
+		t.Fatalf("approved result = %q", text)
+	}
+}
+
 func TestEnsureBuiltinServerUsesAllowedConfiguration(t *testing.T) {
 	store := newControllerStore(t)
 	controller := New(store, Config{})

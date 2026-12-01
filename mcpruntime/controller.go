@@ -732,6 +732,10 @@ func (c *Controller) Invoke(serverID, toolName string, arguments map[string]any)
 		if err := c.store.CreateApprovalRequest(request); err != nil {
 			return InvokeResult{}, err
 		}
+		approvalID, err = c.persistedApprovalID(request.Fingerprint)
+		if err != nil {
+			return InvokeResult{}, err
+		}
 		return InvokeResult{
 			Invocation: map[string]any{
 				"status":          "blocked",
@@ -740,7 +744,7 @@ func (c *Controller) Invoke(serverID, toolName string, arguments map[string]any)
 				"policy_decision": "approval_required",
 				"error":           "This tool requires explicit approval for this exact action",
 			},
-			ApprovalRequestID: request.ID,
+			ApprovalRequestID: approvalID,
 		}, nil
 	}
 	// Only an existing durable grant may authorize a consequential action.
@@ -788,8 +792,26 @@ func (c *Controller) RequestApproval(serverID, toolName string, arguments map[st
 		Arguments:   persistence.RedactedJSON(arguments),
 		Fingerprint: persistence.ApprovalFingerprint(taskID, serverID, toolName, arguments),
 	}
-	err := c.store.CreateApprovalRequest(request)
-	return request, err
+	if err := c.store.CreateApprovalRequest(request); err != nil {
+		return request, err
+	}
+	approvalID, err := c.persistedApprovalID(request.Fingerprint)
+	if err != nil {
+		return request, err
+	}
+	request.ID = approvalID
+	return request, nil
+}
+
+// persistedApprovalID resolves the ID of the durable approval record. Request
+// creation is idempotent for an already pending exact action, so the generated
+// ID is not necessarily the one stored in SQLite.
+func (c *Controller) persistedApprovalID(fingerprint string) (string, error) {
+	stored, err := c.store.GetApprovalByFingerprint(fingerprint)
+	if err != nil {
+		return "", err
+	}
+	return stored.ID, nil
 }
 
 // DecideApproval records a durable granted or denied decision.
