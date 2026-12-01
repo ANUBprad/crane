@@ -658,6 +658,11 @@ def _repair_malformed_run_python_tool_call(text: str) -> Optional[Dict[str, Any]
         code = bytes(code_raw, "utf-8").decode("unicode_escape")
     except Exception:  # noqa: BLE001 - keep malformed content on the normal failure path
         code = code_raw.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+    # The observed local model doubled newlines while serializing the code
+    # string. Convert them only when no real newline exists, so ordinary source
+    # that already contains newlines is left untouched.
+    if "\n" not in code and "\\n" in code:
+        code = code.replace("\\n", "\n")
     args: Dict[str, Any] = {"code": code}
     if timeout is not None:
         args["timeout_seconds"] = timeout

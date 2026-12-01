@@ -470,6 +470,8 @@ class ProviderToolLoopTests(unittest.TestCase):
 
         self.assertEqual(len(tool.calls), 1)
         self.assertIn('Path("C:/crane-acceptance/project-python/calc.py")', tool.calls[0]["code"])
+        self.assertIn("\n", tool.calls[0]["code"])
+        self.assertNotIn("\\n", tool.calls[0]["code"])
         self.assertEqual(tool.calls[0]["timeout_seconds"], 300)
         self.assertEqual(result["tool_calls"][0]["status"], "succeeded")
 
