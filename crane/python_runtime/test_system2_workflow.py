@@ -42,6 +42,52 @@ class PlanValidationTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("unknown tool", err.lower())
 
+    def test_objective_prohibitions_filter_tools_without_granting_others(self) -> None:
+        tools_by_name = {
+            "crane_builtin_web_search": {
+                "model_name": "crane_builtin_web_search", "name": "web_search",
+                "server_id": "crane-builtin", "policy_class": "approval_required",
+            },
+            "web_search": {
+                "model_name": "crane_builtin_web_search", "name": "web_search",
+                "server_id": "crane-builtin", "policy_class": "approval_required",
+            },
+            "crane_builtin_run_python": {
+                "model_name": "crane_builtin_run_python", "name": "run_python",
+                "server_id": "crane-builtin", "policy_class": "approval_required",
+            },
+            "run_python": {
+                "model_name": "crane_builtin_run_python", "name": "run_python",
+                "server_id": "crane-builtin", "policy_class": "approval_required",
+            },
+        }
+        objective = (
+            "Use exactly one run_python call. "
+            "Do not use web_search or fetch_url."
+        )
+
+        filtered = workflow_engine._apply_objective_tool_constraints(objective, tools_by_name)
+
+        self.assertEqual(set(filtered), {"crane_builtin_run_python", "run_python"})
+        self.assertEqual(filtered["run_python"]["policy_class"], "approval_required")
+
+    def test_recovery_replan_preserves_explicit_tool_intent(self) -> None:
+        tools_by_name = {
+            "run_python": {
+                "model_name": "crane_builtin_run_python", "name": "run_python",
+                "server_id": "crane-builtin", "policy_class": "approval_required",
+            },
+        }
+        state = WorkflowState(
+            task_id="replan",
+            user_input="Repair calc.py using exactly one run_python call.",
+            objective="Repair calc.py using exactly one run_python call.",
+        )
+
+        plan = workflow_engine._replan_remaining_plan(state, tools_by_name)
+
+        self.assertEqual([step.required_tools for step in plan], [["run_python"]])
+
     def test_rejects_missing_fields_and_duplicate_ids(self) -> None:
         state = WorkflowState(task_id="t1", user_input="x", objective="x")
         bad = [PlanStep(step_id="s1", description="", expected_outcome="e", completion_criteria="c")]
@@ -65,6 +111,24 @@ class EvaluationAndStateTests(unittest.TestCase):
         out = {"execution_mode": "deterministic_local", "provider": "local", "model_output": None}
         ev = workflow_engine._evaluation_from_output(state, step, out)
         self.assertEqual(ev.outcome, EvaluationOutcome.COMPLETED.value)
+
+    def test_missing_required_tool_evidence_retries_same_step(self) -> None:
+        state = WorkflowState(task_id="t1", user_input="x", objective="x")
+        step = PlanStep(
+            step_id="s1", description="d", expected_outcome="e",
+            completion_criteria="c", required_tools=["run_python"],
+        )
+        output = {
+            "execution_mode": "langchain_ollama_mcp",
+            "model_output": '{"name": "run_python", "parameters": {"code": "print(1)"}}',
+            "tool_calls": [],
+        }
+
+        with mock.patch.object(workflow_engine, "_tool_index", return_value={"run_python": {}}):
+            evaluation = workflow_engine._evaluation_from_output(state, step, output)
+
+        self.assertEqual(evaluation.outcome, EvaluationOutcome.PARTIALLY_COMPLETED.value)
+        self.assertEqual(evaluation.next_action, "retry")
 
     def test_tool_failure_classifies_as_failed(self) -> None:
         state = WorkflowState(task_id="t1", user_input="x", objective="x")

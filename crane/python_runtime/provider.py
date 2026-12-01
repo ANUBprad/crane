@@ -618,6 +618,43 @@ def _parse_tool_arguments(value: Any) -> Dict[str, Any]:
     raise ValueError("tool arguments must be an object")
 
 
+def _extract_embedded_tool_call(text: str) -> Optional[Dict[str, Any]]:
+    """Recover one tool call a small model emitted as plain JSON content.
+
+    The model contract still prefers standard tool calls. Some local models
+    serialize ``{"name": ..., "parameters": {...}}`` into the message content
+    instead. Accept only a complete JSON object with a non-empty tool name and
+    an arguments field; normal tool resolution and approval policy still apply.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    decoder = json.JSONDecoder()
+    start = 0
+    while True:
+        index = text.find("{", start)
+        if index < 0:
+            return None
+        try:
+            candidate, end = decoder.raw_decode(text[index:])
+        except ValueError:
+            start = index + 1
+            continue
+        if isinstance(candidate, dict):
+            name = candidate.get("name") or candidate.get("tool") or candidate.get("tool_name")
+            arguments = candidate.get("parameters")
+            if arguments is None:
+                arguments = candidate.get("arguments")
+            if arguments is None:
+                arguments = candidate.get("args")
+            if isinstance(name, str) and name.strip() and arguments is not None:
+                return {
+                    "id": candidate.get("id"),
+                    "name": name.strip(),
+                    "args": arguments,
+                }
+        start = index + max(1, end)
+
+
 def _tool_json_schema(tool: Any) -> Optional[Dict[str, Any]]:
     """Read the JSON schema exposed by a LangChain tool, if available."""
     schema_object = getattr(tool, "args_schema", None)
@@ -831,7 +868,13 @@ async def _invoke_ollama_with_tools(
                 f"The configured Ollama model {config.model!r} did not complete the tool workflow.",
             ) from exc
 
+        content = getattr(response, "content", "")
+        content_text = _content_to_text(content) if content is not None else ""
         raw_calls = _extract_tool_calls(response)
+        if not raw_calls:
+            embedded_call = _extract_embedded_tool_call(content_text)
+            if embedded_call is not None:
+                raw_calls = [embedded_call]
         prepared_calls: List[Tuple[str, Dict[str, Any]]] = []
         message_calls: List[Dict[str, Any]] = []
         for index, raw_call in enumerate(raw_calls):
@@ -862,8 +905,6 @@ async def _invoke_ollama_with_tools(
                 "args": message_args,
             })
 
-        content = getattr(response, "content", "")
-        content_text = _content_to_text(content) if content is not None else ""
         convo.append(AIMessage(content=content_text, tool_calls=message_calls))
         if not prepared_calls:
             if not content_text.strip():

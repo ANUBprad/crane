@@ -313,6 +313,54 @@ def _normalize_objective(text: str) -> str:
     return normalized[:4000]
 
 
+_PROHIBITION_RE = re.compile(r"\b(?:do not|don't|never|avoid)\b", re.IGNORECASE)
+_PROHIBITION_BOUNDARY_RE = re.compile(r"[.;!?]\s|\n|\b(?:then|after that|instead)\b", re.IGNORECASE)
+
+
+def _tool_identity(tool: Dict[str, Any], fallback_name: str = "") -> Tuple[str, str]:
+    return (
+        str(tool.get("server_id") or ""),
+        str(tool.get("name") or fallback_name),
+    )
+
+
+def _apply_objective_tool_constraints(
+    objective: str,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Remove tools the objective explicitly prohibits for this task.
+
+    This is a narrowing only. It never grants a tool or bypasses policy; an
+    approval-required tool stays approval-required.
+    """
+    if not objective or not tools_by_name:
+        return dict(tools_by_name)
+    aliases: Dict[str, Tuple[str, str]] = {}
+    for key, tool in tools_by_name.items():
+        if not isinstance(tool, dict):
+            continue
+        identity = _tool_identity(tool, key)
+        for alias in (key, tool.get("model_name"), tool.get("name")):
+            if alias:
+                aliases[str(alias).lower()] = identity
+    if not aliases:
+        return dict(tools_by_name)
+    prohibited: set[Tuple[str, str]] = set()
+    for match in _PROHIBITION_RE.finditer(objective):
+        window = objective[match.end():match.end() + 300]
+        window = _PROHIBITION_BOUNDARY_RE.split(window, maxsplit=1)[0]
+        for token in re.findall(r"[A-Za-z0-9_.:-]+", window):
+            identity = aliases.get(token.lower())
+            if identity:
+                prohibited.add(identity)
+    if not prohibited:
+        return dict(tools_by_name)
+    return {
+        key: tool for key, tool in tools_by_name.items()
+        if not isinstance(tool, dict) or _tool_identity(tool, key) not in prohibited
+    }
+
+
 def _available_tools(manager: Optional[MCPManager]) -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = []
     if manager is None:
@@ -1214,6 +1262,24 @@ def _default_plan(objective: str, tools_by_name: Dict[str, Dict[str, Any]]) -> L
     return steps[:MAX_EXECUTION_STEPS]
 
 
+def _replan_remaining_plan(
+    state: WorkflowState,
+    tools_by_name: Dict[str, Dict[str, Any]],
+) -> List[PlanStep]:
+    """Rebuild only the remaining work without discarding explicit tool intent.
+
+    A recovery replan must not broaden the task. If the objective explicitly
+    named tools, those names remain binding; otherwise fall back to the default
+    planner over the already-constrained tool index.
+    """
+    explicit = _plan_from_explicit_tools(state.objective, tools_by_name)
+    if explicit:
+        return explicit
+    if _is_generation_task(state):
+        return _default_generation_plan(state)
+    return _default_plan(state.objective, tools_by_name)
+
+
 def _set_plan(state: WorkflowState, plan: List[PlanStep]) -> None:
     state.plan = plan
     state.pending_steps = [s.step_id for s in plan if s.status == "pending"]
@@ -1491,6 +1557,8 @@ async def _build_plan_with_model(state: WorkflowState, tools: List[Dict[str, Any
         "clarifying_question (empty when confident). Select tools from their names, descriptions, input schemas, "
         "server identity and the objective's requested outcomes; do not require the user to name internal tools. "
         "Order dependent steps so earlier real results are available to later steps. Do not invent tools. "
+        "Respect explicit prohibitions and allowlists in the objective: never include a tool the objective says "
+        "not to use, and when it says to use exactly one tool, plan only that tool. "
         "Use empty required_tools only for reasoning/verification steps. If no available tool confidently matches "
         "an outcome, set confidence below 0.6 and ask one specific clarifying question.\n\n"
         f"Objective: {state.objective}\nAvailable tools: {json.dumps(tool_desc, ensure_ascii=False)}\n"
@@ -1559,8 +1627,8 @@ async def node_plan(raw: Dict[str, Any]) -> Dict[str, Any]:
         return state_to_checkpoint(state)
 
     manager = _get_manager(state.task_id)
-    tools_by_name = _tool_index(manager)
-    tools = _available_tools(manager)
+    tools_by_name = _apply_objective_tool_constraints(state.objective, _tool_index(manager))
+    tools = list(tools_by_name.values())
     has_mcp = bool(manager is not None and manager.configs())
 
     # Resume: preserve existing plan/progress when possible.
@@ -1761,6 +1829,13 @@ def _model_tools_for_step(
         ]
     if has_prior_evidence:
         return []
+    allowed = {
+        str(entry.get("model_name") or entry.get("name") or name)
+        for name, entry in tools_by_name.items()
+        if isinstance(entry, dict)
+    }
+    if allowed:
+        return [tool for tool in model_tools if getattr(tool, "name", "") in allowed]
     return list(model_tools)
 
 
@@ -3073,7 +3148,7 @@ async def node_execute_step(raw: Dict[str, Any]) -> Dict[str, Any]:
         return state_to_checkpoint(state)
 
     manager = _get_manager(state.task_id)
-    tools_by_name = _tool_index(manager)
+    tools_by_name = _apply_objective_tool_constraints(state.objective, _tool_index(manager))
     step = next((s for s in state.plan if s.step_id == state.current_step_id), None)
     if step is None:
         _mark_terminal(state, ExecutionStatus.FAILED, "Execution state lost current step", "No current step selected")
@@ -3242,7 +3317,7 @@ def _evaluation_from_output(state: WorkflowState, step: PlanStep, output: Any) -
             return EvaluationResult(step.step_id, outcome.value, "One or more tool calls did not complete", evidence, "recover")
         if tool_calls or model_output or current_outputs:
             if _step_needs_tool(step, _tool_index(_get_manager(state.task_id))) and not tool_calls and not current_outputs:
-                return EvaluationResult(step.step_id, EvaluationOutcome.PARTIALLY_COMPLETED.value, "Model responded without required tool evidence", [model_output[:200]], "replan")
+                return EvaluationResult(step.step_id, EvaluationOutcome.PARTIALLY_COMPLETED.value, "Model responded without required tool evidence", [model_output[:200]], "retry")
             return EvaluationResult(step.step_id, EvaluationOutcome.COMPLETED.value, "Model produced a grounded step result", [model_output[:300] or "tool output observed"], "continue")
         if exec_mode == "deterministic_local":
             return EvaluationResult(step.step_id, EvaluationOutcome.COMPLETED.value, "Deterministic local step completed", ["deterministic_local"], "continue")
@@ -3420,8 +3495,8 @@ async def node_recover(raw: Dict[str, Any]) -> Dict[str, Any]:
             state.current_step = "planning"
             # simple replan: keep completed steps, rebuild remaining from default planner
             manager = _get_manager(state.task_id)
-            tools_by_name = _tool_index(manager)
-            new_tail = _default_generation_plan(state) if _is_generation_task(state) else _default_plan(state.objective, tools_by_name)
+            tools_by_name = _apply_objective_tool_constraints(state.objective, _tool_index(manager))
+            new_tail = _replan_remaining_plan(state, tools_by_name)
             # avoid duplicate step IDs
             existing = {s.step_id for s in state.plan}
             rebuilt: List[PlanStep] = [s for s in state.plan if s.status == "completed"]

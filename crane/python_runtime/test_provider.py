@@ -432,6 +432,22 @@ class ProviderToolLoopTests(unittest.TestCase):
         self.assertEqual(result["tool_calls"][0]["name"], "tool_probe")
         self.assertEqual(result["tool_calls"][0]["status"], "succeeded")
 
+    def test_plain_json_tool_call_content_is_executed_as_a_tool_call(self) -> None:
+        tool = FakeTool("probe_tool_probe", {"ok": True})
+        content_call = json.dumps({
+            "name": "probe_tool_probe",
+            "parameters": {"value": "CONTENT_CALL"},
+        })
+        responses = [
+            FakeToolResponse(content=content_call),
+            FakeToolResponse("Content tool call completed."),
+        ]
+        result, _ = self.run_loop(responses, [tool])
+
+        self.assertEqual(tool.calls, [{"value": "CONTENT_CALL"}])
+        self.assertEqual(result["tool_calls"][0]["status"], "succeeded")
+        self.assertEqual(result["tool_calls"][0]["arguments"], {"value": "CONTENT_CALL"})
+
     def test_additional_kwargs_tool_calls_are_parsed(self) -> None:
         tool = FakeTool("probe_tool_probe", {"ok": True})
         responses = [
