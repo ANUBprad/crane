@@ -311,7 +311,13 @@ class ToolEvidenceTests(unittest.TestCase):
         workflow_engine._merge_tool_call_records(state, step.step_id, failed_output, _InvocationManager([]))
         failed_evaluation = workflow_engine._evaluation_from_output(state, step, failed_output)
 
-        self.assertEqual(state.tool_calls[0].status, "failed")
+        # Authoritative invocation count is preserved: no manager invocations means
+        # no records in tool_calls. Synthetic observations go to tool_outputs.
+        self.assertEqual(len(state.tool_calls), 0)
+        # The observation is stored in tool_outputs for record-keeping.
+        self.assertGreaterEqual(len(state.tool_outputs), 1)
+        failed_obs = state.tool_outputs[0]
+        self.assertEqual(failed_obs["status"], "failed")
         self.assertEqual(failed_evaluation.outcome, "failed")
         self.assertIn("did not complete", failed_evaluation.summary)
 
@@ -334,7 +340,11 @@ class ToolEvidenceTests(unittest.TestCase):
         )
         blocked_evaluation = workflow_engine._evaluation_from_output(blocked_state, blocked_step, blocked_output)
 
-        self.assertEqual(blocked_state.tool_calls[0].status, "blocked")
+        # Blocked observation also stored in tool_outputs, not tool_calls.
+        self.assertEqual(len(blocked_state.tool_calls), 0)
+        self.assertGreaterEqual(len(blocked_state.tool_outputs), 1)
+        blocked_obs = blocked_state.tool_outputs[0]
+        self.assertEqual(blocked_obs["status"], "blocked")
         self.assertEqual(blocked_evaluation.outcome, "needs_approval")
 
 

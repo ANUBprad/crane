@@ -824,7 +824,13 @@ def _merge_tool_call_records(
     output: Any,
     manager: Optional[MCPManager],
 ) -> None:
-    """Merge authoritative MCP records with provider observations without duplicates."""
+    """Merge authoritative MCP invocation records with provider observations.
+
+    Invariants:
+    - state.tool_calls contains only actual dispatch records (with server_id).
+    - Synthetic provider observations are stored in state.tool_outputs only,
+      never in state.tool_calls, so invocation counts remain accurate.
+    """
     invocations = manager.invocations() if manager is not None else []
     provider_calls = output.get("tool_calls") if isinstance(output, dict) else None
     if not isinstance(provider_calls, list):
@@ -868,19 +874,21 @@ def _merge_tool_call_records(
             continue
         if any(_tool_call_matches_invocation(call, invocation) for invocation in invocations):
             continue
+        # Synthetic provider observation: record in tool_outputs only,
+        # do NOT append to state.tool_calls to preserve authoritative invocation count.
         invocation_id = str(call.get("invocation_id") or "")
         if not invocation_id:
-            invocation_id = f"{step_id}-observed-{len(state.tool_calls) + 1}"
-        if invocation_id in seen:
-            continue
+            invocation_id = f"{step_id}-observed-{len(state.tool_outputs) + 1}"
         result_text = _record_result_text(call.get("result"))
         status, error = _normalize_tool_status(call.get("status"), result_text, call.get("error"))
         arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
         raw_result = call.get("result")
-        record = ToolCallRecord(
-            invocation_id=invocation_id,
+        # Create a lightweight observation record without an invocation_id
+        # so it does not inflate authoritative dispatch counts.
+        obs_record = ToolCallRecord(
+            invocation_id="",
             step_id=step_id,
-            server_id=str(call.get("server_id") or ""),
+            server_id="",
             tool_name=str(call.get("name") or call.get("tool_name") or ""),
             arguments=arguments,
             result=raw_result if isinstance(raw_result, dict) else ({"value": raw_result} if raw_result is not None else None),
@@ -888,18 +896,17 @@ def _merge_tool_call_records(
             status=status,
             duration_ms=int(call.get("duration_ms") or 0),
         )
-        state.tool_calls.append(record)
+        # Append only to tool_outputs for observability; NOT to tool_calls.
         state.tool_outputs.append({
             "step_id": step_id,
-            "server_id": record.server_id,
-            "tool_name": record.tool_name,
-            "arguments": record.arguments,
-            "status": record.status,
-            "result": _text(record.result, MAX_TOOL_OUTPUT_CHARS),
-            "error": record.error,
-            "duration_ms": record.duration_ms,
+            "server_id": "",
+            "tool_name": obs_record.tool_name,
+            "arguments": obs_record.arguments,
+            "status": obs_record.status,
+            "result": _text(obs_record.result, MAX_TOOL_OUTPUT_CHARS),
+            "error": obs_record.error,
+            "duration_ms": obs_record.duration_ms,
         })
-        seen.add(invocation_id)
 
 
 def _mcp_invocation_scope(state: WorkflowState, invocation: Dict[str, Any]) -> str:
@@ -3589,9 +3596,18 @@ async def node_verify(raw: Dict[str, Any]) -> Dict[str, Any]:
     grounded_output = str(final.get("model_output") or "").strip()
     # Preserve compatibility for existing tests/consumers: top-level result includes model_output and tool_calls
     model_output = grounded_output
-    # Prefer last model output text when available
+    # Prefer last model output text when available, but only when the execution
+    # status supports a successful or partial claim. If the task failed or is
+    # partially completed, the model_output must remain grounded in evidence.
     last_model = state.persistent_state.get("last_model_output")
-    if isinstance(last_model, dict) and str(last_model.get("model_output") or "").strip():
+    if (
+        isinstance(last_model, dict)
+        and str(last_model.get("model_output") or "").strip()
+        and state.execution_status in {
+            ExecutionStatus.FULLY_COMPLETED.value,
+            ExecutionStatus.PARTIALLY_COMPLETED.value,
+        }
+    ):
         model_output = str(last_model.get("model_output")).strip()
         final["model_output"] = model_output
     if (
