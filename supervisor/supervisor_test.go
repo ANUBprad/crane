@@ -10,7 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -634,6 +638,269 @@ func TestSupervisorLifecycleAndRuntimeProbe(t *testing.T) {
 	}
 }
 
+// TestStartAfterStopInstallsLiveContext guards against the lifecycle race where
+// Start observed the canceled context left by Stop, marked the supervisor
+// running, and admitted tasks that could never execute.
+func TestStartAfterStopInstallsLiveContext(t *testing.T) {
+	s, store := newHelperSupervisor(t, "success")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.Stop()
+	if s.IsRunning() {
+		t.Fatal("supervisor still reported running after Stop()")
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start() after Stop() error = %v", err)
+	}
+	defer s.Stop()
+	if ctx := s.lifecycleContext(); ctx == nil || ctx.Err() != nil {
+		t.Fatalf("lifecycle context after Start() = %v, want a live context", ctx)
+	}
+	if _, err := s.AdmitTask("restart-task", "run after restart"); err != nil {
+		t.Fatalf("AdmitTask() after restart error = %v", err)
+	}
+	waitForStatus(t, store, "restart-task", "succeeded")
+}
+
+// TestRequestShutdownMarksSupervisorStopped guards against RequestShutdown
+// leaving the supervisor marked running with a canceled context.
+func TestRequestShutdownMarksSupervisorStopped(t *testing.T) {
+	s, store := newHelperSupervisor(t, "success")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RequestShutdown(); err != nil {
+		t.Fatalf("RequestShutdown() error = %v", err)
+	}
+	if s.IsRunning() {
+		t.Fatal("supervisor still reported running after RequestShutdown()")
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start() after RequestShutdown() error = %v", err)
+	}
+	defer s.Stop()
+	if _, err := s.AdmitTask("shutdown-restart-task", "run after shutdown"); err != nil {
+		t.Fatalf("AdmitTask() after restart error = %v", err)
+	}
+	waitForStatus(t, store, "shutdown-restart-task", "succeeded")
+}
+
+// TestConcurrentStartStopLeavesConsistentState exercises Start and Stop from
+// multiple goroutines. A supervisor that ends up running must own a live
+// lifecycle context, and a final Start must accept and execute work.
+func TestConcurrentStartStopLeavesConsistentState(t *testing.T) {
+	s, store := newHelperSupervisor(t, "success")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	const callers = 20
+	var wg sync.WaitGroup
+	begin := make(chan struct{})
+	for index := 0; index < callers; index++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			<-begin
+			if slot%2 == 0 {
+				if err := s.Start(); err != nil {
+					t.Errorf("concurrent Start() error = %v", err)
+				}
+				return
+			}
+			s.Stop()
+		}(index)
+	}
+	close(begin)
+	wg.Wait()
+
+	if s.IsRunning() {
+		if ctx := s.lifecycleContext(); ctx == nil || ctx.Err() != nil {
+			t.Fatalf("running supervisor has lifecycle context %v, want a live context", ctx)
+		}
+	}
+
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start() after concurrent lifecycle calls error = %v", err)
+	}
+	defer s.Stop()
+	if _, err := s.AdmitTask("concurrent-lifecycle-task", "run after concurrent lifecycle calls"); err != nil {
+		t.Fatalf("AdmitTask() error = %v", err)
+	}
+	waitForStatus(t, store, "concurrent-lifecycle-task", "succeeded")
+}
+
+// TestShutdownWaitsForInFlightAdmission pauses an admission immediately before
+// it registers the task, starts shutdown, and verifies shutdown parks on the
+// admission gate. Once released, shutdown must not return until the admitted
+// task goroutine has finished.
+func TestShutdownWaitsForInFlightAdmission(t *testing.T) {
+	s, _ := newHelperSupervisor(t, "success")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeAdd := make(chan struct{})
+	releaseAdd := make(chan struct{})
+	taskFinished := make(chan struct{})
+	var beforeAddOnce, taskFinishedOnce sync.Once
+	s.admissionTestHooks = &admissionTestHooks{
+		beforeAdd: func() {
+			beforeAddOnce.Do(func() {
+				close(beforeAdd)
+				<-releaseAdd
+			})
+		},
+		afterTask: func() { taskFinishedOnce.Do(func() { close(taskFinished) }) },
+	}
+
+	admitErr := make(chan error, 1)
+	go func() {
+		_, err := s.AdmitTask("inflight-admission", "work")
+		admitErr <- err
+	}()
+
+	<-beforeAdd // The admission holds the read gate and has not called wg.Add.
+
+	stopDone := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopDone)
+	}()
+
+	// A pending writer makes TryRLock fail. Spin until shutdown is parked on
+	// the admission write lock, which proves it has not reached wg.Wait.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if s.admissionMu.TryRLock() {
+			s.admissionMu.RUnlock()
+			select {
+			case <-stopDone:
+				t.Fatal("shutdown returned while an admission was still in flight")
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("shutdown did not reach the admission gate")
+			}
+			runtime.Gosched()
+			continue
+		}
+		break
+	}
+
+	select {
+	case <-stopDone:
+		t.Fatal("shutdown returned while an admission was still in flight")
+	default:
+	}
+
+	close(releaseAdd)
+	if err := <-admitErr; err != nil {
+		t.Fatalf("AdmitTask() error = %v", err)
+	}
+	<-stopDone
+
+	// Stop waits on wg and the task goroutine closes taskFinished before
+	// wg.Done, so this signal is already closed whenever Stop returns.
+	select {
+	case <-taskFinished:
+	default:
+		t.Fatal("shutdown returned before the admitted task was accounted for")
+	}
+}
+
+// TestStartAfterTimedOutShutdownDoesNotRecoverOwnedTask proves a new lifecycle
+// cannot recover a durable task while its previous execution is still alive
+// after a shutdown timeout. The old goroutine is held at a barrier before it
+// touches durable state, so the interleaving is deterministic.
+func TestStartAfterTimedOutShutdownDoesNotRecoverOwnedTask(t *testing.T) {
+	s, store := newHelperSupervisor(t, "success")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	const taskID = "owned-task"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{}, 4)
+	var gateOnce sync.Once
+	var executions int32
+	s.admissionTestHooks = &admissionTestHooks{
+		beforeExecute: func(id string) {
+			if id != taskID {
+				return
+			}
+			atomic.AddInt32(&executions, 1)
+			gateOnce.Do(func() {
+				close(entered)
+				<-release
+			})
+		},
+		afterTask: func() { finished <- struct{}{} },
+	}
+
+	if _, err := s.AdmitTask(taskID, "work"); err != nil {
+		t.Fatalf("AdmitTask() error = %v", err)
+	}
+	<-entered // The goroutine owns the task and has not executed durable work.
+	_, timedOutWG := s.lifecycleSnapshot()
+
+	// Force a shutdown timeout while that execution is still owned.
+	s.shutdownTimeout = 25 * time.Millisecond
+	s.Stop()
+	if s.IsRunning() {
+		t.Fatal("supervisor still reported running after timed-out Stop()")
+	}
+	if got := atomic.LoadInt32(&executions); got != 1 {
+		t.Fatalf("executions before restart = %d, want 1", got)
+	}
+
+	// Start again while the old execution is still winding down. Recovery must
+	// skip the still-owned task instead of scheduling a duplicate runtime.
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start() after timed-out shutdown error = %v", err)
+	}
+	_, restartedWG := s.lifecycleSnapshot()
+	if restartedWG == timedOutWG {
+		t.Fatal("Start reused the WaitGroup left behind by the timed-out shutdown")
+	}
+	if got := atomic.LoadInt32(&executions); got != 1 {
+		t.Fatalf("recovery scheduled a duplicate execution for a still-owned task: %d", got)
+	}
+	record, err := store.GetTaskRecord(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != "queued" {
+		t.Fatalf("still-owned task status = %q, want queued (recovery must not mutate it)", record.Status)
+	}
+
+	// Release the old execution. It is bound to the canceled lifecycle and must
+	// exit without performing work or releasing the task prematurely.
+	close(release)
+	<-finished // afterTask fires after ownership release.
+	s.shutdownTimeout = 10 * time.Second
+
+	if got := atomic.LoadInt32(&executions); got != 1 {
+		t.Fatalf("executions after old execution exited = %d, want 1", got)
+	}
+
+	// With the previous execution quiesced, a later lifecycle recovers the
+	// durable task exactly once.
+	if err := s.RequestShutdown(); err != nil {
+		t.Fatalf("RequestShutdown() after quiescence error = %v", err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("Start() after quiescence error = %v", err)
+	}
+	defer s.Stop()
+	waitForStatus(t, store, taskID, "succeeded")
+	if got := atomic.LoadInt32(&executions); got != 2 {
+		t.Fatalf("total executions after recovery = %d, want 2 (one aborted, one recovered)", got)
+	}
+}
+
 func newHelperSupervisor(t *testing.T, mode string) (*Supervisor, *persistence.Store) {
 	t.Helper()
 	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "crane.db"))
@@ -1228,5 +1495,389 @@ func TestRetiredRuntimeCannotOverwriteApprovedCheckpoint(t *testing.T) {
 	latest, ok := store.GetLatestTaskState(taskID)
 	if !ok || string(latest) != string(checkpoint) {
 		t.Fatalf("retired runtime overwrote the approved checkpoint: %s", latest)
+	}
+}
+
+// TestMain lets the test binary act as a deterministic health-check fixture.
+// When the supervisor launches it with the production health arguments, the
+// helper records the invocation and emits the configured response without
+// starting the Go test framework or parsing flags.
+func TestMain(m *testing.M) {
+	if os.Getenv(testHealthHelperEnv) == "1" {
+		os.Exit(runTestHealthHelper())
+	}
+	os.Exit(m.Run())
+}
+
+const (
+	testHealthHelperEnv  = "CRANE_TEST_HEALTH_HELPER"
+	testHealthModeEnv    = "CRANE_TEST_HEALTH_MODE"
+	testHealthCounterEnv = "CRANE_TEST_HEALTH_COUNTER"
+	testHealthDelayEnv   = "CRANE_TEST_HEALTH_DELAY_MS"
+	testHealthGateEnv    = "CRANE_TEST_HEALTH_GATE"
+)
+
+func runTestHealthHelper() int {
+	if counter := os.Getenv(testHealthCounterEnv); counter != "" {
+		if file, err := os.OpenFile(counter, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			_, _ = fmt.Fprintln(file, "probe")
+			_ = file.Close()
+		}
+	}
+	writeHealthy := func() {
+		fmt.Printf(`{"protocol":"crane-agent/%s","status":"healthy","version":%q,"python_version":"test"}`+"\n",
+			python_protocol.ProtocolVersion, python_protocol.ProtocolVersion)
+	}
+	switch os.Getenv(testHealthModeEnv) {
+	case "delay":
+		delay := 300
+		if raw := os.Getenv(testHealthDelayEnv); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				delay = parsed
+			}
+		}
+		time.Sleep(time.Duration(delay) * time.Millisecond)
+		writeHealthy()
+	case "slow":
+		time.Sleep(10 * time.Second)
+		writeHealthy()
+	case "gate":
+		gate := os.Getenv(testHealthGateEnv)
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 4
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		writeHealthy()
+	case "malformed":
+		fmt.Print("{malformed")
+	case "protocol":
+		fmt.Printf(`{"protocol":"crane-agent/9.9.9","status":"healthy","version":%q,"python_version":"test"}`+"\n",
+			python_protocol.ProtocolVersion)
+	case "unhealthy":
+		fmt.Printf(`{"protocol":"crane-agent/%s","status":"degraded","version":%q,"python_version":"test"}`+"\n",
+			python_protocol.ProtocolVersion, python_protocol.ProtocolVersion)
+	case "exit":
+		return 3
+	default:
+		writeHealthy()
+	}
+	return 0
+}
+
+type healthProbeFixture struct {
+	supervisor *Supervisor
+	counter    string
+	gate       string
+}
+
+func newHealthProbeFixture(t *testing.T, mode string) *healthProbeFixture {
+	t.Helper()
+	store, err := persistence.NewStore(filepath.Join(t.TempDir(), "crane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	s := NewWithStore(store)
+	s.pythonRuntimePath = os.Args[0]
+	s.healthProbeTimeout = 2 * time.Second
+	fixture := &healthProbeFixture{
+		supervisor: s,
+		counter:    filepath.Join(t.TempDir(), "health-probes.log"),
+		gate:       filepath.Join(t.TempDir(), "health-gate"),
+	}
+	t.Setenv(testHealthHelperEnv, "1")
+	t.Setenv(testHealthModeEnv, mode)
+	t.Setenv(testHealthCounterEnv, fixture.counter)
+	t.Setenv(testHealthGateEnv, fixture.gate)
+	t.Setenv("CRANE_PYTHON_HOME", "")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	return fixture
+}
+
+func probeInvocationCount(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read probe counter: %v", err)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func waitForProbeInvocation(t *testing.T, path string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if probeInvocationCount(t, path) >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("probe invocation count = %d, want at least %d", probeInvocationCount(t, path), want)
+}
+
+func probeWaiterCount(s *Supervisor) int {
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if s.healthProbe == nil {
+		return 0
+	}
+	return s.healthProbe.waiters
+}
+
+func waitForProbeWaiters(t *testing.T, s *Supervisor, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if probeWaiterCount(s) >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("probe waiters = %d, want at least %d", probeWaiterCount(s), want)
+}
+
+// TestRuntimeAvailableConcurrentCallsShareOneProbe holds a single health
+// subprocess open while ten callers enter RuntimeAvailable. Exactly one
+// subprocess may be launched, and every caller must receive its result.
+func TestRuntimeAvailableConcurrentCallsShareOneProbe(t *testing.T) {
+	fixture := newHealthProbeFixture(t, "gate")
+	fixture.supervisor.healthProbeTimeout = 10 * time.Second
+
+	const callers = 10
+	type probeResult struct {
+		available bool
+		detail    string
+	}
+	results := make([]probeResult, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for index := 0; index < callers; index++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			<-start
+			available, detail := fixture.supervisor.RuntimeAvailable()
+			results[slot] = probeResult{available: available, detail: detail}
+		}(index)
+	}
+	close(start)
+
+	// Wait until the leader has launched its subprocess and every other caller
+	// has attached to the same in-flight probe before releasing the gate. The
+	// gate keeps the leader blocked, so no caller can observe a completed probe
+	// and start a second one.
+	waitForProbeInvocation(t, fixture.counter, 1)
+	waitForProbeWaiters(t, fixture.supervisor, callers-1)
+	if err := os.WriteFile(fixture.gate, []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+
+	invocations := probeInvocationCount(t, fixture.counter)
+	if invocations != 1 {
+		t.Fatalf("health subprocess invocations = %d, want exactly 1 for %d concurrent callers", invocations, callers)
+	}
+	t.Logf("health subprocess invocations = %d for %d concurrent callers", invocations, callers)
+	if !results[0].available || results[0].detail != "Python test" {
+		t.Fatalf("shared probe result = (%v, %q), want (true, %q)", results[0].available, results[0].detail, "Python test")
+	}
+	for index := 1; index < callers; index++ {
+		if results[index] != results[0] {
+			t.Fatalf("caller %d result = (%v, %q), want shared result (%v, %q)",
+				index, results[index].available, results[index].detail, results[0].available, results[0].detail)
+		}
+	}
+}
+
+// TestRuntimeAvailableTimeoutIsDistinctAndDoesNotPoisonProbes verifies a
+// timeout is reported within a bounded duration, is distinguishable from an
+// unhealthy response, and does not prevent a later fresh probe from succeeding.
+func TestRuntimeAvailableTimeoutIsDistinctAndDoesNotPoisonProbes(t *testing.T) {
+	fixture := newHealthProbeFixture(t, "slow")
+	fixture.supervisor.healthProbeTimeout = 2 * time.Second
+
+	start := time.Now()
+	available, detail := fixture.supervisor.RuntimeAvailable()
+	elapsed := time.Since(start)
+	if available {
+		t.Fatalf("timed-out probe reported available with detail %q", detail)
+	}
+	if detail != healthDetailTimeout {
+		t.Fatalf("timeout detail = %q, want %q", detail, healthDetailTimeout)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("timed-out probe took %s, want a bounded duration", elapsed)
+	}
+	if strings.Contains(detail, healthDetailUnhealthy) || strings.Contains(detail, healthDetailInvalid) {
+		t.Fatalf("timeout is not distinguishable from an unhealthy response: %q", detail)
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != 1 {
+		t.Fatalf("health subprocess invocations = %d, want 1", got)
+	}
+
+	t.Setenv(testHealthModeEnv, "healthy")
+	fixture.supervisor.healthProbeTimeout = 2 * time.Second
+	start = time.Now()
+	available, detail = fixture.supervisor.RuntimeAvailable()
+	if !available || detail != "Python test" {
+		t.Fatalf("fresh probe after timeout = (%v, %q), want (true, %q)", available, detail, "Python test")
+	}
+	if elapsed = time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("fresh probe after timeout took %s", elapsed)
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != 2 {
+		t.Fatalf("health subprocess invocations = %d, want 2 (timeout then fresh probe)", got)
+	}
+}
+
+// TestRuntimeAvailableFailedProbeRecovers verifies a failed subprocess does
+// not poison the next probe.
+func TestRuntimeAvailableFailedProbeRecovers(t *testing.T) {
+	fixture := newHealthProbeFixture(t, "exit")
+	fixture.supervisor.healthProbeTimeout = 2 * time.Second
+
+	available, detail := fixture.supervisor.RuntimeAvailable()
+	if available {
+		t.Fatalf("failed probe reported available with detail %q", detail)
+	}
+	if !strings.Contains(detail, healthDetailProcessFailed) {
+		t.Fatalf("failed probe detail = %q, want it to contain %q", detail, healthDetailProcessFailed)
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != 1 {
+		t.Fatalf("health subprocess invocations = %d, want 1", got)
+	}
+
+	t.Setenv(testHealthModeEnv, "healthy")
+	available, detail = fixture.supervisor.RuntimeAvailable()
+	if !available || detail != "Python test" {
+		t.Fatalf("fresh probe after failure = (%v, %q), want (true, %q)", available, detail, "Python test")
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != 2 {
+		t.Fatalf("health subprocess invocations = %d, want 2 (failure then fresh probe)", got)
+	}
+}
+
+// TestRuntimeAvailableLaunchFailureIsDistinct verifies an executable that
+// cannot be started is reported differently from a timeout or unhealthy reply.
+func TestRuntimeAvailableLaunchFailureIsDistinct(t *testing.T) {
+	fixture := newHealthProbeFixture(t, "healthy")
+	fixture.supervisor.pythonRuntimePath = filepath.Join(t.TempDir(), "missing-python-runtime.exe")
+	fixture.supervisor.healthProbeTimeout = time.Second
+
+	available, detail := fixture.supervisor.RuntimeAvailable()
+	if available {
+		t.Fatalf("missing runtime reported available with detail %q", detail)
+	}
+	if !strings.Contains(detail, healthDetailStartFailed) {
+		t.Fatalf("launch failure detail = %q, want it to contain %q", detail, healthDetailStartFailed)
+	}
+	if strings.Contains(detail, healthDetailTimeout) || strings.Contains(detail, healthDetailUnhealthy) {
+		t.Fatalf("launch failure is not distinguishable from timeout/unhealthy: %q", detail)
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != 0 {
+		t.Fatalf("health subprocess invocations = %d, want 0 for an unstartable runtime", got)
+	}
+}
+
+// TestRuntimeAvailableRejectsInvalidHealthResponses asserts malformed JSON,
+// protocol mismatch and a non-healthy status each produce an error result.
+func TestRuntimeAvailableRejectsInvalidHealthResponses(t *testing.T) {
+	tests := []struct {
+		name       string
+		mode       string
+		wantDetail string
+	}{
+		{name: "malformed json", mode: "malformed", wantDetail: healthDetailInvalid},
+		{name: "protocol mismatch", mode: "protocol", wantDetail: healthDetailUnhealthy},
+		{name: "non-healthy status", mode: "unhealthy", wantDetail: healthDetailUnhealthy},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newHealthProbeFixture(t, test.mode)
+			available, detail := fixture.supervisor.RuntimeAvailable()
+			if available {
+				t.Fatalf("invalid health response reported available with detail %q", detail)
+			}
+			if detail != test.wantDetail {
+				t.Fatalf("detail = %q, want %q", detail, test.wantDetail)
+			}
+			if got := probeInvocationCount(t, fixture.counter); got != 1 {
+				t.Fatalf("health subprocess invocations = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestRuntimeAvailableStopDuringProbeDoesNotDeadlock stops the supervisor
+// while a health subprocess is gated open, then verifies Start() can run a
+// fresh probe.
+func TestRuntimeAvailableStopDuringProbeDoesNotDeadlock(t *testing.T) {
+	fixture := newHealthProbeFixture(t, "gate")
+	fixture.supervisor.healthProbeTimeout = 10 * time.Second
+
+	type probeResult struct {
+		available bool
+		detail    string
+	}
+	resultCh := make(chan probeResult, 1)
+	go func() {
+		available, detail := fixture.supervisor.RuntimeAvailable()
+		resultCh <- probeResult{available: available, detail: detail}
+	}()
+	waitForProbeInvocation(t, fixture.counter, 1)
+
+	stopDone := make(chan struct{})
+	go func() {
+		fixture.supervisor.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop() blocked while a health probe was in flight")
+	}
+
+	select {
+	case result := <-resultCh:
+		if result.available {
+			t.Fatalf("in-flight probe reported available after Stop() with detail %q", result.detail)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight probe did not finish after Stop() canceled it")
+	}
+
+	if available, detail := fixture.supervisor.RuntimeAvailable(); available || detail != "supervisor is not running" {
+		t.Fatalf("RuntimeAvailable() after Stop() = (%v, %q), want (false, %q)",
+			available, detail, "supervisor is not running")
+	}
+
+	if err := fixture.supervisor.Start(); err != nil {
+		t.Fatalf("Start() after Stop(): %v", err)
+	}
+	t.Setenv(testHealthModeEnv, "healthy")
+	fixture.supervisor.healthProbeTimeout = 2 * time.Second
+	before := probeInvocationCount(t, fixture.counter)
+	available, detail := fixture.supervisor.RuntimeAvailable()
+	if !available || detail != "Python test" {
+		t.Fatalf("fresh probe after Start() = (%v, %q), want (true, %q)", available, detail, "Python test")
+	}
+	if got := probeInvocationCount(t, fixture.counter); got != before+1 {
+		t.Fatalf("health subprocess invocations = %d, want %d after a fresh probe", got, before+1)
 	}
 }

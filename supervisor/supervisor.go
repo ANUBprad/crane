@@ -34,6 +34,16 @@ const (
 	maxEventSubscribers     = 32
 	eventBufferSize         = 128
 	approvalRejectionReason = "approval rejected by user"
+
+	// Health probe outcomes are distinct so callers can tell a timed-out probe
+	// apart from a process that never started and from an unhealthy response.
+	healthDetailTimeout       = "python runtime health check timed out"
+	healthDetailCanceled      = "python runtime health check canceled"
+	healthDetailInvalid       = "python runtime returned an invalid health response"
+	healthDetailUnhealthy     = "python runtime health check did not pass"
+	healthDetailStartFailed   = "python runtime could not be started"
+	healthDetailProcessFailed = "python runtime health check failed"
+	healthDetailUnavailable   = "python runtime is unavailable"
 )
 
 var (
@@ -56,14 +66,15 @@ type taskContext struct {
 }
 
 type runningTask struct {
-	id      string
-	cancel  context.CancelFunc
-	stdin   io.WriteCloser
-	stderr  *boundedBuffer
-	write   sync.Mutex
-	done    chan struct{}
-	once    sync.Once
-	retired atomic.Bool
+	id         string
+	generation uint64
+	cancel     context.CancelFunc
+	stdin      io.WriteCloser
+	stderr     *boundedBuffer
+	write      sync.Mutex
+	done       chan struct{}
+	once       sync.Once
+	retired    atomic.Bool
 
 	assistantMu          sync.Mutex
 	assistantText        strings.Builder
@@ -187,15 +198,58 @@ type Supervisor struct {
 	shutdownTimeout   time.Duration
 	store             *persistence.Store
 	started           atomic.Bool
-	ctx               context.Context
-	cancel            context.CancelFunc
-	wg                sync.WaitGroup
-	limits            chan struct{}
-	activeMu          sync.Mutex
-	active            map[string]*runningTask
-	taskContexts      map[string]taskContext
-	emitMu            sync.Mutex
-	events            *eventHub
+	// lifecycleMu serializes Start and shutdown transitions so a concurrent
+	// Start/Stop cannot leave the supervisor marked running with a canceled
+	// context.
+	lifecycleMu sync.Mutex
+	// admissionMu gates external task admission against shutdown. Admission
+	// holds the read lock from its running check through enqueue's wg.Add;
+	// shutdown takes the write lock before it starts waiting so no task can be
+	// registered after the wait begins.
+	admissionMu sync.RWMutex
+	// ctxMu protects only the lifecycle context fields. Task goroutines read
+	// the context without holding lifecycleMu, so a shutdown timeout cannot
+	// deadlock with code that reads the context.
+	ctxMu  sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
+	// taskWG counts the executions admitted by the lifecycle that owns ctx.
+	// Each fresh Start installs a new WaitGroup, so a shutdown that timed out
+	// never leaves a registered waiter on the group a later lifecycle uses.
+	taskWG *sync.WaitGroup
+	limits chan struct{}
+	// taskOwnersMu protects taskOwners and nextTaskGeneration. An entry means
+	// a live task goroutine currently owns that durable task ID, regardless of
+	// which lifecycle admitted it. Recovery consults this so a Start after a
+	// timed-out shutdown cannot run a task its previous execution still owns.
+	taskOwnersMu       sync.Mutex
+	taskOwners         map[string]uint64
+	nextTaskGeneration uint64
+	activeMu           sync.Mutex
+	active             map[string]*runningTask
+	taskContexts       map[string]taskContext
+	emitMu             sync.Mutex
+	events             *eventHub
+	// healthMu protects healthProbe and healthProbeTimeout. It is never held
+	// while the Python health subprocess runs.
+	healthMu sync.Mutex
+	// healthProbe is the single in-flight health probe. Concurrent callers
+	// wait on its done channel and read the shared result. It is nil when no
+	// probe is in flight.
+	healthProbe *healthProbe
+	// healthProbeTimeout overrides runtimeProbeTimeout when non-zero. It is an
+	// internal test seam and is not part of the public API.
+	healthProbeTimeout time.Duration
+	// admissionTestHooks is nil in production. Package tests use it to make
+	// the admission/shutdown interleaving deterministic.
+	admissionTestHooks *admissionTestHooks
+}
+
+// admissionTestHooks are internal test seams for the task goroutine lifecycle.
+type admissionTestHooks struct {
+	beforeAdd     func()
+	beforeExecute func(id string)
+	afterTask     func()
 }
 
 // New creates a new Supervisor with the default per-user persistence store.
@@ -217,6 +271,7 @@ func NewWithStore(store *persistence.Store) *Supervisor {
 		cancel:          cancel,
 		shutdownTimeout: 10 * time.Second,
 		limits:          make(chan struct{}, maxConcurrentTasks),
+		taskWG:          &sync.WaitGroup{},
 		active:          make(map[string]*runningTask),
 		taskContexts:    make(map[string]taskContext),
 		events:          newEventHub(store),
@@ -229,18 +284,72 @@ func (s *Supervisor) Start() error {
 	if s == nil || s.store == nil {
 		return errors.New("supervisor persistence store is not initialized")
 	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	if err := s.store.HealthCheck(); err != nil {
 		return fmt.Errorf("supervisor store health check: %w", err)
 	}
-	if s.ctx == nil {
-		s.ctx, s.cancel = context.WithCancel(context.Background())
+	// A previous Stop or RequestShutdown canceled the context. A fresh Start
+	// must install a live context (and its own task WaitGroup) before it marks
+	// the supervisor running.
+	if ctx := s.lifecycleContext(); ctx == nil || ctx.Err() != nil {
+		s.installLifecycle(context.WithCancel(context.Background()))
 	}
 	s.started.Store(true)
-	if err := s.recoverInterruptedTasks(); err != nil {
+	// Reconcile under the admission write gate so no external admission or
+	// approval resume can interleave with recovery. This keeps a task from
+	// being both recovered and resumed, and preserves the documented rule that
+	// queued work begins only after reconciliation.
+	s.admissionMu.Lock()
+	recoveryErr := s.recoverInterruptedTasks()
+	s.admissionMu.Unlock()
+	if recoveryErr != nil {
 		s.started.Store(false)
-		return err
+		return recoveryErr
 	}
 	return nil
+}
+
+// installLifecycle installs a fresh live context and a fresh task WaitGroup.
+// Abandoning the old WaitGroup is deliberate: a shutdown that timed out may
+// still have a registered waiter on it, and reusing that group would violate
+// sync.WaitGroup's Add/Wait rules.
+func (s *Supervisor) installLifecycle(ctx context.Context, cancel context.CancelFunc) *sync.WaitGroup {
+	wg := &sync.WaitGroup{}
+	s.ctxMu.Lock()
+	s.ctx = ctx
+	s.cancel = cancel
+	s.taskWG = wg
+	s.ctxMu.Unlock()
+	return wg
+}
+
+func (s *Supervisor) lifecycleContext() context.Context {
+	s.ctxMu.RLock()
+	defer s.ctxMu.RUnlock()
+	return s.ctx
+}
+
+// lifecycleSnapshot returns one lifecycle's context and task WaitGroup as a
+// pair so a task can never be counted against a different lifecycle.
+func (s *Supervisor) lifecycleSnapshot() (context.Context, *sync.WaitGroup) {
+	s.ctxMu.Lock()
+	defer s.ctxMu.Unlock()
+	if s.taskWG == nil {
+		s.taskWG = &sync.WaitGroup{}
+	}
+	return s.ctx, s.taskWG
+}
+
+// lifecycleCancelAndWaitGroup returns the cancel function and WaitGroup of the
+// lifecycle being shut down.
+func (s *Supervisor) lifecycleCancelAndWaitGroup() (context.CancelFunc, *sync.WaitGroup) {
+	s.ctxMu.Lock()
+	defer s.ctxMu.Unlock()
+	if s.taskWG == nil {
+		s.taskWG = &sync.WaitGroup{}
+	}
+	return s.cancel, s.taskWG
 }
 
 // IsRunning reports supervisor lifecycle state, not mere API liveness.
@@ -263,47 +372,141 @@ func (s *Supervisor) SetPythonRuntime(path string) {
 	}
 }
 
+// healthProbeResult carries the result of a single runtime health probe.
+type healthProbeResult struct {
+	available bool
+	detail    string
+}
+
+// healthProbe is the in-flight single-flight health probe. The result is
+// written once before done is closed, so every waiter observes it after
+// receiving from done.
+type healthProbe struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	result healthProbeResult
+	// waiters counts callers attached to this in-flight probe. It is protected
+	// by healthMu and lets the concurrency test prove every caller joined the
+	// same probe before the gate is released.
+	waiters int
+}
+
 // RuntimeAvailable probes the Python agent runtime through its health command.
+// Concurrent callers share a single in-flight subprocess: the first caller
+// becomes the leader and runs the probe without holding healthMu, while later
+// callers wait on the shared done channel and receive the same result.
+// Timeouts, launch failures and unhealthy responses are reported distinctly.
 func (s *Supervisor) RuntimeAvailable() (bool, string) {
 	if !s.IsRunning() {
 		return false, "supervisor is not running"
 	}
+
+	s.healthMu.Lock()
+	// Re-check under the lock so a concurrent Stop() cannot start a probe
+	// after the supervisor has already been marked unavailable.
+	if !s.IsRunning() {
+		s.healthMu.Unlock()
+		return false, "supervisor is not running"
+	}
+	if probe := s.healthProbe; probe != nil {
+		probe.waiters++
+		s.healthMu.Unlock()
+		<-probe.done
+		return probe.result.available, probe.result.detail
+	}
+
+	timeout := s.healthProbeTimeout
+	if timeout <= 0 {
+		timeout = runtimeProbeTimeout
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	probe := &healthProbe{done: make(chan struct{}), cancel: cancel}
+	s.healthProbe = probe
+	s.healthMu.Unlock()
+
+	// Run the subprocess without holding healthMu so joiners can attach to
+	// this probe and Stop() can cancel it without blocking.
+	result := s.probePythonRuntime(ctx, timeout)
+	cancel()
+
+	s.healthMu.Lock()
+	if s.healthProbe == probe {
+		s.healthProbe = nil
+	}
+	probe.result = result
+	close(probe.done)
+	s.healthMu.Unlock()
+
+	return result.available, result.detail
+}
+
+// probePythonRuntime tries each configured runtime candidate with an
+// independent bounded timeout. The parent context is canceled by Stop().
+func (s *Supervisor) probePythonRuntime(parent context.Context, timeout time.Duration) healthProbeResult {
 	candidates := []string{s.pythonRuntimePath}
 	if s.pythonRuntimePath == "" {
 		candidates = runtimeenv.PythonCandidates()
 	}
+
+	lastDetail := ""
 	for _, runtimePath := range candidates {
 		if runtimePath == "" {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), runtimeProbeTimeout)
-		cmd := exec.CommandContext(ctx, runtimePath, "-m", "crane.python_runtime", "--health")
-		runtimeenv.Configure(cmd)
-		output, err := cmd.Output()
-		cancel()
-		if err != nil {
-			continue
+		result := probeRuntimeCandidate(parent, runtimePath, timeout)
+		if result.available {
+			return result
 		}
-		var response struct {
-			Protocol      string `json:"protocol"`
-			Status        string `json:"status"`
-			Version       string `json:"version"`
-			PythonVersion string `json:"python_version"`
+		lastDetail = result.detail
+		if parent.Err() == context.Canceled {
+			return healthProbeResult{detail: healthDetailCanceled}
 		}
-		if json.Unmarshal(output, &response) != nil {
-			return false, "python runtime returned an invalid health response"
-		}
-		if response.Status != "healthy" || response.Version != python_protocol.ProtocolVersion ||
-			response.Protocol != "crane-agent/"+python_protocol.ProtocolVersion {
-			return false, "python runtime health check did not pass"
-		}
-		detail := "Python"
-		if response.PythonVersion != "" {
-			detail += " " + response.PythonVersion
-		}
-		return true, detail
 	}
-	return false, "python runtime is unavailable"
+	if lastDetail == "" {
+		lastDetail = healthDetailUnavailable
+	}
+	return healthProbeResult{detail: lastDetail}
+}
+
+func probeRuntimeCandidate(parent context.Context, runtimePath string, timeout time.Duration) healthProbeResult {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, runtimePath, "-m", "crane.python_runtime", "--health")
+	runtimeenv.Configure(cmd)
+	output, err := cmd.Output()
+	if err != nil {
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			return healthProbeResult{detail: healthDetailTimeout}
+		case parent.Err() == context.Canceled:
+			return healthProbeResult{detail: healthDetailCanceled}
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return healthProbeResult{detail: fmt.Sprintf("%s: %v", healthDetailProcessFailed, err)}
+		}
+		return healthProbeResult{detail: fmt.Sprintf("%s: %v", healthDetailStartFailed, err)}
+	}
+
+	var response struct {
+		Protocol      string `json:"protocol"`
+		Status        string `json:"status"`
+		Version       string `json:"version"`
+		PythonVersion string `json:"python_version"`
+	}
+	if json.Unmarshal(output, &response) != nil {
+		return healthProbeResult{detail: healthDetailInvalid}
+	}
+	if response.Status != "healthy" || response.Version != python_protocol.ProtocolVersion ||
+		response.Protocol != "crane-agent/"+python_protocol.ProtocolVersion {
+		return healthProbeResult{detail: healthDetailUnhealthy}
+	}
+	detail := "Python"
+	if response.PythonVersion != "" {
+		detail += " " + response.PythonVersion
+	}
+	return healthProbeResult{available: true, detail: detail}
 }
 
 // HealthCheck verifies supervisor state and store responsiveness.
@@ -321,6 +524,13 @@ func (s *Supervisor) AdmitTask(id, input string) (persistence.TaskRecord, error)
 
 // AdmitTaskWithContext durably accepts one task with optional conversation context and workspace.
 func (s *Supervisor) AdmitTaskWithContext(id, input string, conversationID string, conversationMessages []python_protocol.ConversationMessage, workspace string) (persistence.TaskRecord, error) {
+	if s == nil {
+		return persistence.TaskRecord{}, errors.New("supervisor is not running")
+	}
+	// Hold the admission gate across the running check and enqueue's wg.Add so
+	// shutdown cannot begin waiting while this admission is in flight.
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
 	if !s.IsRunning() {
 		return persistence.TaskRecord{}, errors.New("supervisor is not running")
 	}
@@ -548,6 +758,13 @@ func (s *Supervisor) decideMCPApproval(taskID, scope, decision string) error {
 // ApproveTask grants an approval scope and resumes a waiting-for-approval task.
 // If approved is false, the task remains terminal/failed with a clear rejection.
 func (s *Supervisor) ApproveTask(id string, approved bool, scope string) (persistence.TaskRecord, error) {
+	if s == nil {
+		return persistence.TaskRecord{}, errors.New("supervisor is not running")
+	}
+	// Hold the admission gate so a concurrent shutdown cannot begin waiting
+	// before the resumed task is registered with wg.
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
 	if !s.IsRunning() {
 		return persistence.TaskRecord{}, errors.New("supervisor is not running")
 	}
@@ -644,7 +861,10 @@ func (s *Supervisor) ApproveTask(id string, approved bool, scope string) (persis
 		return persistence.TaskRecord{}, err
 	}
 	s.emitEvent(id, "approval_granted", map[string]any{"scope": scope})
-	s.enqueue(id, task["input"], updatedCheckpoint, true)
+	// The previous runtime was retired above, so its claim is superseded rather
+	// than joined. This keeps recovery from resuming the unapproved checkpoint
+	// in the interval between retirement and resume.
+	s.enqueueTakeover(id, task["input"], updatedCheckpoint, true)
 	return s.store.GetTaskRecord(id)
 }
 
@@ -789,61 +1009,177 @@ func mustJSON(value any) json.RawMessage {
 	return encoded
 }
 
-func (s *Supervisor) enqueue(id, input string, checkpoint []byte, resume bool) {
-	s.wg.Add(1)
+func (s *Supervisor) enqueue(id, input string, checkpoint []byte, resume bool) bool {
+	generation, claimed := s.claimTaskOwner(id)
+	if !claimed {
+		// A live execution (typically one outliving a timed-out shutdown)
+		// still owns this task. Scheduling another goroutine would execute the
+		// same durable task twice.
+		return false
+	}
+	// Bind the task to the lifecycle that admitted it. A later Start after a
+	// timed-out shutdown must not let an unscheduled task adopt the new
+	// context or count against the new lifecycle's WaitGroup.
+	lifecycleCtx, lifecycleWG := s.lifecycleSnapshot()
+	s.launchTask(lifecycleCtx, lifecycleWG, id, input, checkpoint, resume, generation)
+	return true
+}
+
+// launchTask registers one supervised execution for a task that the caller has
+// already claimed. The execution is counted only against the WaitGroup of the
+// lifecycle that admitted it.
+func (s *Supervisor) launchTask(lifecycleCtx context.Context, lifecycleWG *sync.WaitGroup, id, input string, checkpoint []byte, resume bool, generation uint64) {
+	if hooks := s.admissionTestHooks; hooks != nil && hooks.beforeAdd != nil {
+		hooks.beforeAdd()
+	}
+	lifecycleWG.Add(1)
 	go func() {
-		defer s.wg.Done()
-		s.executeTask(id, input, checkpoint, resume)
+		// transfer is set when executeTask hands ownership to a replacement
+		// goroutine, so this goroutine must not release the replacement's claim.
+		var transfer bool
+		defer func() {
+			if !transfer {
+				s.releaseTaskOwner(id, generation)
+			}
+			if hooks := s.admissionTestHooks; hooks != nil && hooks.afterTask != nil {
+				hooks.afterTask()
+			}
+			lifecycleWG.Done()
+		}()
+		if hooks := s.admissionTestHooks; hooks != nil && hooks.beforeExecute != nil {
+			hooks.beforeExecute(id)
+		}
+		transfer = s.executeTask(lifecycleCtx, lifecycleWG, id, input, checkpoint, resume, generation)
 	}()
 }
 
-func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume bool) {
+// claimTaskOwner atomically records that a goroutine owns id. It returns false
+// when another live execution already owns the task.
+func (s *Supervisor) claimTaskOwner(id string) (uint64, bool) {
+	s.taskOwnersMu.Lock()
+	defer s.taskOwnersMu.Unlock()
+	if s.taskOwners == nil {
+		s.taskOwners = make(map[string]uint64)
+	}
+	if _, exists := s.taskOwners[id]; exists {
+		return 0, false
+	}
+	s.nextTaskGeneration++
+	generation := s.nextTaskGeneration
+	s.taskOwners[id] = generation
+	return generation, true
+}
+
+// releaseTaskOwner removes the claim only when it still belongs to generation,
+// so an old goroutine cannot release a replacement's ownership.
+func (s *Supervisor) releaseTaskOwner(id string, generation uint64) {
+	s.taskOwnersMu.Lock()
+	if s.taskOwners[id] == generation {
+		delete(s.taskOwners, id)
+	}
+	s.taskOwnersMu.Unlock()
+}
+
+// transferTaskOwner atomically moves ownership from generation to a fresh
+// generation owned by the replacement goroutine. It fails when the original
+// claim is no longer held, which means recovery or another path already took
+// ownership.
+func (s *Supervisor) transferTaskOwner(id string, generation uint64) (uint64, bool) {
+	s.taskOwnersMu.Lock()
+	defer s.taskOwnersMu.Unlock()
+	if s.taskOwners[id] != generation {
+		return 0, false
+	}
+	s.nextTaskGeneration++
+	replacement := s.nextTaskGeneration
+	s.taskOwners[id] = replacement
+	return replacement, true
+}
+
+// taskOwned reports whether a live execution currently owns id.
+func (s *Supervisor) taskOwned(id string) bool {
+	s.taskOwnersMu.Lock()
+	defer s.taskOwnersMu.Unlock()
+	_, owned := s.taskOwners[id]
+	return owned
+}
+
+// claimTaskOwnerForced replaces any existing claim with a fresh generation. It
+// is used only after the previous runtime was retired, when the caller has
+// stopped it and the durable checkpoint now belongs to the replacement run.
+func (s *Supervisor) claimTaskOwnerForced(id string) uint64 {
+	s.taskOwnersMu.Lock()
+	defer s.taskOwnersMu.Unlock()
+	if s.taskOwners == nil {
+		s.taskOwners = make(map[string]uint64)
+	}
+	s.nextTaskGeneration++
+	generation := s.nextTaskGeneration
+	s.taskOwners[id] = generation
+	return generation
+}
+
+// enqueueTakeover schedules a replacement run that deliberately supersedes a
+// retired execution's ownership claim.
+func (s *Supervisor) enqueueTakeover(id, input string, checkpoint []byte, resume bool) {
+	generation := s.claimTaskOwnerForced(id)
+	lifecycleCtx, lifecycleWG := s.lifecycleSnapshot()
+	s.launchTask(lifecycleCtx, lifecycleWG, id, input, checkpoint, resume, generation)
+}
+
+func (s *Supervisor) executeTask(lifecycleCtx context.Context, lifecycleWG *sync.WaitGroup, id, input string, checkpoint []byte, resume bool, generation uint64) bool {
+	// A task bound to a canceled lifecycle must not start, even if it is
+	// scheduled after a timed-out shutdown and a later Start. Leaving the
+	// durable record for startup recovery avoids running it twice.
+	if lifecycleCtx.Err() != nil {
+		return false
+	}
 	select {
 	case s.limits <- struct{}{}:
-	case <-s.ctx.Done():
-		return
+	case <-lifecycleCtx.Done():
+		return false
 	}
 	defer func() { <-s.limits }()
 
 	record, err := s.store.GetTaskRecord(id)
 	if err != nil || isTerminal(record.Status) {
-		return
+		return false
 	}
 	if record.Status == "cancelling" || record.Status == "cancelled" {
 		_ = s.finalize(id, "cancelled", "", "task cancelled before execution", nil)
-		return
+		return false
 	}
 	changed, err := s.store.TransitionTask(id, "starting", "queued", "starting")
 	if err != nil {
-		return
+		return false
 	}
 	if !changed && record.Status != "starting" && record.Status != "running" {
-		return
+		return false
 	}
 	s.emitEvent(id, "task_starting", map[string]any{"status": "starting"})
 
-	taskCtx, cancel := context.WithTimeout(s.ctx, taskExecutionTimeout)
+	taskCtx, cancel := context.WithTimeout(lifecycleCtx, taskExecutionTimeout)
 	defer cancel()
 	cmd := s.pythonCommand(taskCtx)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		_ = s.finalize(id, "failed", "", "unable to create Python runtime input", nil)
-		return
+		return false
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
 		_ = s.finalize(id, "failed", "", "unable to create Python runtime output", nil)
-		return
+		return false
 	}
 	stderr := &boundedBuffer{limit: 16 << 10}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = s.finalize(id, "failed", "", "unable to start Python runtime", nil)
-		return
+		return false
 	}
-	task := &runningTask{id: id, cancel: cancel, stdin: stdin, stderr: stderr, done: make(chan struct{})}
+	task := &runningTask{id: id, generation: generation, cancel: cancel, stdin: stdin, stderr: stderr, done: make(chan struct{})}
 	s.activeMu.Lock()
 	s.active[id] = task
 	s.activeMu.Unlock()
@@ -863,7 +1199,7 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 	if err != nil {
 		cancel()
 		_ = task.finish(s, "failed", "", "unable to load MCP execution context", nil)
-		return
+		return false
 	}
 	s.activeMu.Lock()
 	ctxMeta := s.taskContexts[id]
@@ -887,7 +1223,7 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 	if err := task.send(submission); err != nil {
 		cancel()
 		_ = task.finish(s, "failed", "", "unable to submit task to Python runtime", nil)
-		return
+		return false
 	}
 	// A cancellation can arrive between admission and child registration. Once
 	// the child exists, forward that decision so its later result cannot revive
@@ -933,19 +1269,19 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 		fmt.Fprintln(os.Stderr, "CRANE: task runtime stderr: "+fmt.Sprint(persistence.RedactMCPValue(stderrText)))
 	}
 	if record, err := s.store.GetTaskRecord(id); err == nil && isTerminal(record.Status) {
-		return
+		return false
 	}
 	if task.retired.Load() {
-		return
+		return false
 	}
-	if s.ctx.Err() != nil {
+	if lifecycleCtx.Err() != nil {
 		s.emitEvent(id, "recovery_deferred", map[string]any{"reason": "supervisor_shutdown"})
-		return
+		return false
 	}
 	if errors.Is(taskCtx.Err(), context.DeadlineExceeded) {
 		s.emitEvent(id, "task_deadline_exceeded", map[string]any{"timeout_ms": taskExecutionTimeout.Milliseconds()})
 		_ = task.finish(s, "failed", `{"code":"task_deadline_exceeded"}`, "Exceeded supervisor execution budget", nil)
-		return
+		return false
 	}
 	resumeCheckpoint, shouldResume := s.handleRuntimeCrash(id, task, waitErr)
 	if shouldResume {
@@ -953,8 +1289,15 @@ func (s *Supervisor) executeTask(id, input string, checkpoint []byte, resume boo
 		// it out of this run's deferred cleanup until the replacement exits.
 		keepContext = true
 		s.restoreTaskContext(id, resumeCheckpoint)
-		s.enqueue(id, input, resumeCheckpoint, true)
+		replacement, ok := s.transferTaskOwner(id, generation)
+		if !ok {
+			// Ownership moved unexpectedly; never launch a duplicate runtime.
+			return false
+		}
+		s.launchTask(lifecycleCtx, lifecycleWG, id, input, resumeCheckpoint, true, replacement)
+		return true
 	}
+	return false
 }
 
 // handleRuntimeCrash reconciles a runtime exit that produced no terminal
@@ -1328,6 +1671,13 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 		return err
 	}
 	for _, record := range records {
+		// A prior execution that outlived a timed-out shutdown still owns its
+		// durable task. Recovering it here would run the same task twice, so
+		// leave it to a later Start after that execution has quiesced.
+		if s.taskOwned(record.ID) {
+			s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "task_still_owned"})
+			continue
+		}
 		task, err := s.store.GetTask(record.ID)
 		if err != nil {
 			continue
@@ -1349,7 +1699,9 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 			// Queued tasks can be interrupted before their first checkpoint.
 			// Restore from the durable task record so the workspace survives.
 			s.restoreTaskContext(record.ID, nil)
-			s.enqueue(record.ID, input, nil, false)
+			if !s.enqueue(record.ID, input, nil, false) {
+				s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "task_still_owned"})
+			}
 		case "starting", "running":
 			checkpoint, ok := s.store.GetLatestTaskState(record.ID)
 			if !ok {
@@ -1397,7 +1749,9 @@ func (s *Supervisor) recoverInterruptedTasks() error {
 					"reason": decision.Reason, "checkpoint": true, "evidence": decision.Evidence,
 				})
 				s.restoreTaskContext(record.ID, checkpoint)
-				s.enqueue(record.ID, input, checkpoint, true)
+				if !s.enqueue(record.ID, input, checkpoint, true) {
+					s.emitEvent(record.ID, "recovery_skipped", map[string]any{"reason": "task_still_owned"})
+				}
 				continue
 			}
 			code, message := "ambiguous_recovery", "interrupted task was not resumed because an in-flight operation may have side effects"
@@ -1468,12 +1822,38 @@ func (s *Supervisor) RequestShutdown() error {
 	if s == nil {
 		return nil
 	}
-	if s.cancel != nil {
-		s.cancel()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	return s.shutdownLocked()
+}
+
+// shutdownLocked marks the supervisor stopped, cancels the lifecycle context
+// and any in-flight health probe, and waits for owned tasks. The caller must
+// hold lifecycleMu.
+func (s *Supervisor) shutdownLocked() error {
+	// Taking the write side of the admission gate waits for in-flight
+	// admissions to finish their wg.Add and then blocks new ones. Every task
+	// that can be registered is therefore already counted before wg.Wait.
+	s.admissionMu.Lock()
+	s.healthMu.Lock()
+	s.started.Store(false)
+	probe := s.healthProbe
+	s.healthProbe = nil
+	s.healthMu.Unlock()
+	s.admissionMu.Unlock()
+	if probe != nil {
+		probe.cancel()
+	}
+	// Capture this lifecycle's WaitGroup before canceling. A later Start
+	// installs a new group, so the waiter left behind by a timed-out shutdown
+	// can never be reused by a new lifecycle.
+	cancel, wg := s.lifecycleCancelAndWaitGroup()
+	if cancel != nil {
+		cancel()
 	}
 	done := make(chan struct{})
 	go func() {
-		s.wg.Wait()
+		wg.Wait()
 		close(done)
 	}()
 	select {
@@ -1506,12 +1886,16 @@ func HealthCheck() error {
 func Version() string { return "0.1.0" }
 
 // Stop marks the supervisor unavailable and cancels supervisor-owned work.
+// It cancels and detaches any in-flight health probe without waiting for the
+// subprocess, so it cannot deadlock. A later Start() can run a fresh probe and
+// install a live lifecycle context.
 func (s *Supervisor) Stop() {
 	if s == nil {
 		return
 	}
-	s.started.Store(false)
-	if err := s.RequestShutdown(); err != nil {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := s.shutdownLocked(); err != nil {
 		fmt.Fprintln(os.Stderr, "CRANE supervisor shutdown warning:", persistence.RedactMCPValue(err.Error()))
 	}
 }
