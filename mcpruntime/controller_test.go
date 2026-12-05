@@ -459,6 +459,10 @@ func TestControllerRepeatedBlockedInvocationReturnsPersistedApprovalID(t *testin
 }
 
 func TestEnsureBuiltinServerUsesAllowedConfiguration(t *testing.T) {
+	// Isolate from any runtime installed on the host. Without an explicit home,
+	// builtinEntryArg falls back to runtimeenv discovery and would resolve the
+	// installed entry script instead of exercising the portable relative path.
+	t.Setenv("CRANE_PYTHON_HOME", t.TempDir())
 	store := newControllerStore(t)
 	controller := New(store, Config{})
 	controller.ensureBuiltinServer()
