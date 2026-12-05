@@ -140,6 +140,44 @@ func TestStatusAndResultReadPersistedTaskWithoutSupervisor(t *testing.T) {
 	}
 }
 
+func TestStatusRoutesFlagsWithoutTaskIDToSupervisor(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		supervisor bool
+	}{
+		{"bare", nil, true},
+		{"leading output flag", []string{"--output", "json"}, true},
+		{"equals output flag", []string{"--output=json"}, true},
+		{"task id", []string{"status-task"}, false},
+		{"task id with trailing flag", []string{"status-task", "--output", "json"}, false},
+		{"task id with leading flag", []string{"--output", "json", "status-task"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isSupervisorStatusRequest(tc.args); got != tc.supervisor {
+				t.Fatalf("isSupervisorStatusRequest(%q) = %v, want %v", tc.args, got, tc.supervisor)
+			}
+		})
+	}
+}
+
+func TestStatusOutputFlagWithoutTaskIDProbesSupervisor(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+
+	var out, errOut bytes.Buffer
+	err := run([]string{"status", "--output", "json"}, &out, &errOut)
+	if err == nil {
+		t.Fatal("status --output json succeeded without a running supervisor")
+	}
+	if strings.Contains(err.Error(), "requires exactly one task ID") {
+		t.Fatalf("status --output json was routed to task status: %v", err)
+	}
+	if !strings.Contains(err.Error(), "supervisor is not running") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestStatusAndResultJSONAcceptFlagsAroundTaskID(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LOCALAPPDATA", root)

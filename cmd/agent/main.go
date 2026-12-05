@@ -86,8 +86,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "auth":
 		return runAuth(args[1:], stdout, stderr)
 	case "status":
-		if len(args) == 1 {
-			return runSupervisorStatus(nil, stdout, stderr)
+		if isSupervisorStatusRequest(args[1:]) {
+			return runSupervisorStatus(args[1:], stdout, stderr)
 		}
 		return runTaskStatus(args[1:], stdout, stderr)
 	case "result":
@@ -457,6 +457,20 @@ func runStop(args []string, stdout, stderr io.Writer) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// isSupervisorStatusRequest reports whether a status invocation targets the
+// supervisor rather than a persisted task. A task ID positional selects task
+// status; flags alone select supervisor status so `crane status --output json`
+// matches the documented supervisor interface.
+func isSupervisorStatusRequest(args []string) bool {
+	flags := flag.NewFlagSet("status", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.String("output", "text", "output mode: text or json")
+	if err := flags.Parse(normalizeFlagArgs(args, []string{"output"}, nil)); err != nil {
+		return false
+	}
+	return flags.NArg() == 0
 }
 
 func runSupervisorStatus(args []string, stdout, stderr io.Writer) error {
