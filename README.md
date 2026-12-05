@@ -227,6 +227,7 @@ The following are intentionally **not** claimed as complete:
 | [SECURITY_AND_PRIVACY.md](SECURITY_AND_PRIVACY.md) | Trust boundaries, approvals, secrets, egress |
 | [DISTRIBUTION_AND_INSTALLATION.md](DISTRIBUTION_AND_INSTALLATION.md) | Windows packaging/install/update/rollback/uninstall |
 | [WINDOWS_ACCEPTANCE_TESTS.md](WINDOWS_ACCEPTANCE_TESTS.md) | Windows acceptance criteria |
+| [docs/release-readiness/MASTER-EXECUTION-REPORT.md](docs/release-readiness/MASTER-EXECUTION-REPORT.md) | Latest release-readiness execution evidence and verdict |
 | [PROJECT_TRACKER.md](PROJECT_TRACKER.md) | Evidence-based status and blockers |
 | [DEVELOPMENT_RULES.md](DEVELOPMENT_RULES.md) | Engineering and validation rules |
 | [DECISIONS.md](DECISIONS.md) | Recorded decisions |
