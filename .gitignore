@@ -22,6 +22,14 @@ htmlcov/
 *.test
 *.out
 
+# Local build outputs and scratch files
+/agent
+/agent~
+/crane.db
+*.bak
+*.orig
+*.orig2
+
 # Editors and operating systems
 .vscode/
 .idea/
