@@ -41,6 +41,9 @@ jobs:
       - name: Install locked Python dependencies
         run: python -m pip install --disable-pip-version-check --require-hashes -r requirements.lock.txt
 
+      - name: Install test Python dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-test.txt
+
       - name: Test SBOM generator
         run: python scripts/generate-sbom.py --self-test
 

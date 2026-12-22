@@ -1,0 +1,4 @@
+# Test-only Python dependencies for CI/source validation.
+# Production packaged-runtime dependencies remain in requirements.lock.txt.
+# Install into the same interpreter after the locked production dependencies.
+pytest==9.2.0
