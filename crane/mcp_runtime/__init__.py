@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -264,13 +265,15 @@ class MCPServerConfig:
 
         if transport == TRANSPORT_STDIO:
             allowed_commands = {
-                item.strip()
+                item.strip().lower()
                 for item in os.environ.get(
                     "CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node"
                 ).split(",")
                 if item.strip()
             }
-            if command not in allowed_commands:
+            command_name = Path(command).name.lower()
+            command_name_no_ext = command_name[:-4] if command_name.endswith(".exe") else command_name
+            if command.lower() not in allowed_commands and command_name not in allowed_commands and command_name_no_ext not in allowed_commands:
                 raise MCPError(
                     "mcp_executable_not_allowed",
                     "MCP stdio executable is not on the explicit allowlist",

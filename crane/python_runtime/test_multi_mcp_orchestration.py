@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,7 +30,7 @@ def stdio_config(server_id: str, probe_file: Path | None = None) -> MCPServerCon
         "server_id": server_id,
         "name": f"Multi test {server_id}",
         "transport": "stdio",
-        "command": "python",
+        "command": sys.executable,
         "args": [str(TEST_SERVER)],
         "env": env,
         "enabled": True,

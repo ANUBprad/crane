@@ -593,5 +593,33 @@ class WorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(manager.workspace, project)
 
 
+class StdioAllowlistTest(unittest.TestCase):
+    def test_full_path_python_command_allowed_when_basename_allowlisted(self) -> None:
+        # Regression: Windows hosts may have a broken PATH alias named "python";
+        # using an absolute interpreter path must still be accepted when the
+        # executable basename is on the explicit allowlist.
+        config = MCPServerConfig.from_dict({
+            "server_id": "stdio-path",
+            "name": "stdio path",
+            "transport": "stdio",
+            "command": r"C:\Python312\python.exe",
+            "args": ["-u", "server.py"],
+            "enabled": True,
+        })
+        self.assertEqual(config.command, r"C:\Python312\python.exe")
+
+    def test_unknown_stdio_command_still_rejected(self) -> None:
+        with self.assertRaises(Exception) as ctx:
+            MCPServerConfig.from_dict({
+                "server_id": "stdio-bad",
+                "name": "stdio bad",
+                "transport": "stdio",
+                "command": r"C:\tools\evil.exe",
+                "args": [],
+                "enabled": True,
+            })
+        self.assertEqual(getattr(ctx.exception, "code", None), "mcp_executable_not_allowed")
+
+
 if __name__ == "__main__":
     unittest.main()

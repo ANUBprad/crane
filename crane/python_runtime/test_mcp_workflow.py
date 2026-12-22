@@ -29,7 +29,7 @@ def stdio_config(server_id: str = "workflow-test") -> MCPServerConfig:
         "server_id": server_id,
         "name": "Workflow Test Server",
         "transport": "stdio",
-        "command": "python",
+        "command": sys.executable,
         "args": [str(TEST_SERVER)],
         "enabled": True,
         "connect_timeout_seconds": 10,
