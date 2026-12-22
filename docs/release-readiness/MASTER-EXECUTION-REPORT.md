@@ -98,3 +98,5 @@ The release remains explicitly unsigned (`signature.scheme=none`, `signature.sta
 The implementation and packaging path are internally consistent and reproducible same-host. Promotion requires resolving R-01 through R-03 on controlled infrastructure and completing the clean-machine checklist in [WINDOWS_ACCEPTANCE_TESTS.md](../../WINDOWS_ACCEPTANCE_TESTS.md).
 
 See [TEST-ACCEPTANCE-MATRIX.md](TEST-ACCEPTANCE-MATRIX.md), [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md), [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md), and [RELEASE-MANIFEST.md](RELEASE-MANIFEST.md).
+
+**2026-12-22 qualification update:** [RC14-QUALIFICATION-UPDATE-2026-12-22.md](RC14-QUALIFICATION-UPDATE-2026-12-22.md) records CI remediation commits, Windows 11 host acceptance-harness PASS, race-job addition (NOT RUN), and remaining blocked/not-run gates.
