@@ -240,6 +240,8 @@ jobs:
     name: Go race detector
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CGO_ENABLED: "1"
 
     steps:
       - name: Check out source

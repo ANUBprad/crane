@@ -63,7 +63,20 @@ def make_step(step_id: str, description: str, tools: List[str] | None = None, de
     )
 
 
+def _allow_test_python(test: unittest.TestCase) -> None:
+    """Explicitly trust the running interpreter for real stdio test servers."""
+    patcher = mock.patch.dict(
+        os.environ,
+        {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable},
+    )
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class ToolNamespaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _allow_test_python(self)
+
     def test_sanitized_server_id_collisions_do_not_collapse(self) -> None:
         pairs = [("srv-1", "get_value"), ("srv.1", "get_value"), ("srv_1", "get_value")]
         names = [model_tool_name(server_id, tool_name, pairs) for server_id, tool_name in pairs]
@@ -324,6 +337,9 @@ class ToolNamespaceTests(unittest.TestCase):
 
 
 class CrossServerExecutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _allow_test_python(self)
+
     def test_prior_tool_evidence_is_injected_into_later_model_prompt(self) -> None:
         state = WorkflowState(task_id="evidence-prompt", user_input="follow up", objective="follow up")
         step = make_step("follow", "Use the source result in a dependent call.")

@@ -13,12 +13,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
@@ -225,6 +226,66 @@ def _parse_timeout(raw: Any, default: float, maximum: float, name: str) -> float
     return value
 
 
+def _canonical_stdio_path(path: str | os.PathLike[str]) -> str:
+    """Return a normalized, symlink/junction-resolved executable identity."""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _stdio_allowlist() -> tuple[Set[str], Set[str]]:
+    """Return (literal entries, canonical executable identities) from policy."""
+    raw = os.environ.get("CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node")
+    literal: Set[str] = set()
+    canonical: Set[str] = set()
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        literal.add(os.path.normcase(entry))
+        if os.path.dirname(entry):
+            candidate = Path(entry)
+            if candidate.exists():
+                canonical.add(_canonical_stdio_path(candidate))
+        else:
+            found = shutil.which(entry)
+            if found:
+                canonical.add(_canonical_stdio_path(found))
+    return literal, canonical
+
+
+def _validate_stdio_command(command: str, cwd: Optional[str] = None) -> None:
+    """Enforce explicit executable identity for stdio MCP commands.
+
+    Bare allowlist entries remain PATH-resolved for compatibility. Path-like
+    commands must resolve to an explicitly allowlisted executable identity;
+    basename matching alone would permit substitution from untrusted
+    directories (for example ``C:\\untrusted\\python.exe``).
+    """
+    if not command:
+        raise MCPError("mcp_executable_not_allowed", "MCP stdio executable is not configured")
+    literal, canonical = _stdio_allowlist()
+    has_path = bool(os.path.dirname(command))
+    if not has_path and os.path.normcase(command) in literal:
+        return
+    if has_path:
+        candidate = Path(command)
+        if not candidate.is_absolute() and cwd:
+            candidate = Path(cwd) / candidate
+        resolved = _canonical_stdio_path(candidate)
+    else:
+        found = shutil.which(command)
+        if found is None:
+            raise MCPError("mcp_executable_not_allowed", "MCP stdio executable is not on the explicit allowlist")
+        resolved = _canonical_stdio_path(found)
+    if resolved not in canonical:
+        raise MCPError(
+            "mcp_executable_not_allowed",
+            "MCP stdio executable is not on the explicit allowlist",
+        )
+
+
 @dataclass(frozen=True)
 class MCPServerConfig:
     """Validated, non-secret-safe MCP server configuration."""
@@ -264,20 +325,7 @@ class MCPServerConfig:
         allow_remote = raw.get("allow_remote_endpoint") is True
 
         if transport == TRANSPORT_STDIO:
-            allowed_commands = {
-                item.strip().lower()
-                for item in os.environ.get(
-                    "CRANE_MCP_ALLOWED_COMMANDS", "python,pythonw,node"
-                ).split(",")
-                if item.strip()
-            }
-            command_name = Path(command).name.lower()
-            command_name_no_ext = command_name[:-4] if command_name.endswith(".exe") else command_name
-            if command.lower() not in allowed_commands and command_name not in allowed_commands and command_name_no_ext not in allowed_commands:
-                raise MCPError(
-                    "mcp_executable_not_allowed",
-                    "MCP stdio executable is not on the explicit allowlist",
-                )
+            _validate_stdio_command(command)
             if not isinstance(args_raw, (list, tuple)) or len(args_raw) > 32:
                 raise MCPError("mcp_invalid_configuration", "MCP stdio arguments are invalid")
             args: List[str] = []
@@ -751,6 +799,9 @@ class MCPManager:
         try:
             try:
                 if config.transport == TRANSPORT_STDIO:
+                    # Re-check at launch: relative commands resolve against the
+                    # server workspace, so validate against that exact cwd.
+                    _validate_stdio_command(config.command, cwd=self.workspace)
                     params = StdioServerParameters(
                         command=config.command,
                         args=list(config.args),

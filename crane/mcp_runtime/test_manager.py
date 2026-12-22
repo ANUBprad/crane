@@ -1,6 +1,9 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -18,8 +21,11 @@ from crane.mcp_runtime import (
     MCPToolRecord,
     POLICY_ALLOWED,
     POLICY_APPROVAL_REQUIRED,
+    _canonical_stdio_path,
     _http_auth_headers,
     _preflight_http_auth,
+    _stdio_allowlist,
+    _validate_stdio_command,
     action_fingerprint,
     configure_manager,
 )
@@ -593,32 +599,117 @@ class WorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(manager.workspace, project)
 
 
-class StdioAllowlistTest(unittest.TestCase):
-    def test_full_path_python_command_allowed_when_basename_allowlisted(self) -> None:
-        # Regression: Windows hosts may have a broken PATH alias named "python";
-        # using an absolute interpreter path must still be accepted when the
-        # executable basename is on the explicit allowlist.
-        config = MCPServerConfig.from_dict({
-            "server_id": "stdio-path",
-            "name": "stdio path",
+class StdioAllowlistSecurityTest(unittest.TestCase):
+    """Regression coverage for executable identity enforcement in stdio policy."""
+
+    @staticmethod
+    def _config(command: str) -> MCPServerConfig:
+        return MCPServerConfig.from_dict({
+            "server_id": "stdio-security",
+            "name": "stdio security",
             "transport": "stdio",
-            "command": r"C:\Python312\python.exe",
-            "args": ["-u", "server.py"],
+            "command": command,
+            "args": [],
             "enabled": True,
         })
-        self.assertEqual(config.command, r"C:\Python312\python.exe")
 
-    def test_unknown_stdio_command_still_rejected(self) -> None:
-        with self.assertRaises(Exception) as ctx:
-            MCPServerConfig.from_dict({
-                "server_id": "stdio-bad",
-                "name": "stdio bad",
-                "transport": "stdio",
-                "command": r"C:\tools\evil.exe",
-                "args": [],
-                "enabled": True,
-            })
-        self.assertEqual(getattr(ctx.exception, "code", None), "mcp_executable_not_allowed")
+    @staticmethod
+    def _decoy(directory: Path, name: str = "python.exe") -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / name
+        target.write_text("", encoding="utf-8")
+        return target
+
+    def test_explicit_trusted_python_path_allowed(self) -> None:
+        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
+            self.assertEqual(self._config(sys.executable).command, sys.executable)
+
+    def test_relative_path_to_allowed_executable_allowed_and_rechecked_at_launch(self) -> None:
+        python_dir = Path(sys.executable).parent
+        rel_command = os.path.join(".", Path(sys.executable).name)
+        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
+            previous = os.getcwd()
+            os.chdir(python_dir)
+            try:
+                config = self._config(rel_command)
+            finally:
+                os.chdir(previous)
+            # The same relative text resolves to a trusted binary from the
+            # interpreter directory, but must be rejected from a workspace cwd.
+            _validate_stdio_command(config.command, cwd=str(python_dir))
+            with self.assertRaises(MCPError) as ctx:
+                _validate_stdio_command(config.command, cwd=tempfile.gettempdir())
+            self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+
+    def test_disallowed_executable_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
+            for command in (sys.executable, r"C:\tools\evil.exe", "/usr/bin/env"):
+                with self.subTest(command=command), self.assertRaises(MCPError) as ctx:
+                    self._config(command)
+                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+
+    def test_allowed_basename_in_untrusted_directory_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            decoy = self._decoy(Path(temp) / "untrusted")
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
+                with self.assertRaises(MCPError) as ctx:
+                    self._config(str(decoy))
+                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+
+    def test_windows_exe_case_variations(self) -> None:
+        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
+            self.assertEqual(self._config(sys.executable.upper()).command, sys.executable.upper())
+            found = shutil.which("python")
+            if os.name == "nt" and found:
+                self.assertEqual(self._config("PYTHON.EXE").command, "PYTHON.EXE")
+
+    def test_paths_containing_spaces(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            allowed = self._decoy(Path(temp) / "Trusted Python Dir", "python.exe")
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + str(allowed)}):
+                self.assertEqual(self._config(str(allowed)).command, str(allowed))
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
+                with self.assertRaises(MCPError) as ctx:
+                    self._config(str(allowed))
+                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+
+    def test_symlink_or_junction_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            link = Path(temp) / "python_dir_link"
+            target = Path(sys.executable).parent
+            if os.name == "nt":
+                result = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                    capture_output=True, text=True, check=False,
+                )
+                if result.returncode != 0:
+                    self.skipTest(f"junction creation unavailable: {result.stderr.strip()}")
+            else:
+                try:
+                    os.symlink(target, link, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest(f"symlink creation unavailable: {exc}")
+            via_link = link / Path(sys.executable).name
+            self.assertEqual(_canonical_stdio_path(via_link), _canonical_stdio_path(sys.executable))
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
+                self.assertEqual(self._config(str(via_link)).command, str(via_link))
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
+                with self.assertRaises(MCPError) as ctx:
+                    self._config(str(via_link))
+                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+
+    def test_path_based_resolution_and_bare_compatibility(self) -> None:
+        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
+            _, canonical = _stdio_allowlist()
+            found = shutil.which("python")
+            if found:
+                self.assertIn(_canonical_stdio_path(found), canonical)
+                self.assertEqual(self._config("python").command, "python")
+            with tempfile.TemporaryDirectory() as temp:
+                decoy = self._decoy(Path(temp))
+                with self.assertRaises(MCPError) as ctx:
+                    self._config(str(decoy))
+                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,20 @@ def stdio_config(server_id: str = "workflow-test") -> MCPServerConfig:
     })
 
 
+def _allow_test_python(test: unittest.TestCase) -> None:
+    """Explicitly trust the running interpreter for real stdio test servers."""
+    patcher = mock.patch.dict(
+        os.environ,
+        {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable},
+    )
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class MCPWorkflowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        _allow_test_python(self)
+
     def test_stdio_tool_discovery_policy_and_real_invocation(self) -> None:
         async def scenario() -> None:
             manager = MCPManager()
