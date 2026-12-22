@@ -57,7 +57,11 @@ No RC14 files were modified, renamed, rebuilt, or regenerated.
 **Local validation (this host):**
 - Affected test: `python -m unittest crane.python_runtime.test_generation.GenerationSafetyTests.test_default_fastapi_manifest_is_sqlite_backed_and_validates -v` → `Ran 1 test in 3.218s`, `OK`, exit 0.
 - Python compile: `python -m compileall -q crane` → exit 0.
-- Full Python suite: `python -m unittest discover -s crane -p "test_*.py"` → `Ran 183 tests in 36.298s`, `FAILED (failures=9, skipped=1)`, exit 1. **All 9 failures are pre-existing/environment-related MCP workflow/orchestration tests reproduced on a clean detached worktree at HEAD (same 9 failures) and are not caused by this CI fix.** The 9 failures: `test_mcp_workflow` (4) and `test_multi_mcp_orchestration` (5) — tasks failed / tool results false in this host environment.
+- Full Python suite (before fix, same host): `python -m unittest discover -s crane -p "test_*.py" -v` → `Ran 183 tests ... FAILED (failures=9, skipped=1)`, exit 1. Log: `C:\Users\ANUBHAV\AppData\Local\Temp\crane-py-full.log`.
+- Root cause (all 9): MCP stdio integration tests hardcoded `command: "python"`. On this Windows host, `python` resolves to the broken Microsoft Store alias (`C:\Users\ANUBHAV\AppData\Local\Microsoft\WindowsApps\python.exe`) which emits "Python was not found..." and exits; MCP connect therefore failed (`mcp_connect_failed`), causing workflow/tool assertions to fail. Reproduced on clean detached worktree at HEAD (same 9 failures). This was a test portability/environment assumption defect (not an MCP product/runtime defect).
+- Fix (commit `0e6cc33`): tests now use `sys.executable`; `crane/mcp_runtime/__init__.py` allowlist now accepts an absolute/relative stdio command path when its basename is allowlisted (security policy unchanged). Regression test added: `crane.mcp_runtime.test_manager.StdioAllowlistTest`.
+- Affected modules after fix: `python -m unittest crane.python_runtime.test_mcp_workflow crane.python_runtime.test_multi_mcp_orchestration` → `Ran 32 tests in 43.298s`, `OK`, exit 0.
+- Full Python suite after fix: `python -m compileall -q crane` exit 0; `python -m unittest discover -s crane -p "test_*.py"` → `Ran 185 tests in 63.560s`, `OK (skipped=1)`, exit 0.
 - Desktop: `npm run typecheck` → exit 0; `npm run build` → exit 0.
 
 ## 4. Go validation (PASS) / race gate (NOT RUN locally)
@@ -93,26 +97,36 @@ This is **existing Windows 11 host** acceptance only (not clean-machine). No RC1
 
 ## 7. Authenticode signing readiness (BLOCKED)
 
-- No code-signing certificates found in CurrentUser/LocalMachine "My" stores.
-- `signtool.exe` not found on PATH.
-- No signing script/process in repo; build manifest records `signature.scheme=none`, `status=unverified`.
+- No code-signing certificates found in CurrentUser/LocalMachine "My" stores (public metadata only; no private key material accessed/exported). `certutil -user -store My` shows only self-signed trust certificates without code-signing EKU.
+- `signtool.exe` is not on PATH but is present in the installed Windows SDK at `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe`.
+- GitHub-hosted runner labels `crane-clean-win11`/`crane-clean-win10` are declared in `.github/workflows/clean-windows-acceptance.yml`; no registered self-hosted runners were visible via `gh api repos/ANUBprad/crane/actions/runners` (no runners or no permission).
+- No approved signing script/process in repo; build manifest records `signature.scheme=none`, `status=unverified`.
 - RC14 artifacts remain unsigned. No certificate was created/exported/used.
 
-Required for release owner (not performed): provide approved production Authenticode cert (code-signing EKU, valid chain, private key protected/non-exported as policy requires), sign a **copy** in a staging directory, timestamp, verify with `Get-AuthenticodeSignature` and Windows trust checks, record thumbprint/timestamp/signing command.
+Required certificate acquisition/authorization checklist for release owner (not performed):
+1. Acquire an approved production Authenticode code-signing certificate (OV/EV as required by the release owner), with code-signing EKU `1.3.6.1.5.5.7.3.3`, valid validity window, and full chain to a trusted root.
+2. Confirm authorization/signing permissions for the CRANE release owner and designated signer; keep private keys protected (HSM/token/authorized signing service, no exported PFX unless explicitly permitted).
+3. Stage **copies** only in a separate directory; never modify `build/release/0.1.3-rc14` or its manifest/hashes.
+4. Sign with the Windows SDK `signtool.exe` (`sign /fd SHA256 /tr <approved RFC3161 timestamp URL> /td SHA256`) and verify with `Get-AuthenticodeSignature` plus chain/trust and timestamp checks.
+5. Record signer subject, issuer, thumbprint, timestamp, verified signature status, and signed-copy hashes separately from the frozen unsigned candidate.
+
+No certificate acquisition, signing, or private-key access/export was performed here.
 
 ## 8. Remaining release blockers
 
-- **BLOCKED:** Race detector not executed (CI job added but not run; no local CGO toolchain).
+- **BLOCKED:** Race detector not executed (CI job added but not run; no local CGO toolchain). Local `go test -race ./supervisor/... ./localapi/... ./mcpruntime/...` cannot run with `CGO_ENABLED=0` and no gcc/clang/MSYS2/TDM-GCC.
 - **BLOCKED:** Authenticode signing (no approved production certificate).
 - **NOT RUN:** Clean physical Windows 10/11 x64 acceptance.
 - **NOT RUN:** Cross-machine reproducibility.
 - **NOT RUN:** Controlled release host/publish.
 - **NOT VERIFIED:** Offline/no-egress instrumentation; live MCP Streamable HTTP connect/discover; interactive approval prompt end-to-end on clean machine.
-- **Known pre-existing local test issue:** 9 MCP workflow/orchestration Python tests fail on this host (also on clean HEAD worktree); requires investigation but not caused by this qualification change.
+- **Resolved (2026-12-22, post-update):** the 9 MCP workflow/orchestration Python failures were caused by tests hardcoding `python` (Windows Store alias on this host). Fixed by using `sys.executable` in tests and allowing allowlisted stdio basenames for absolute paths (`0e6cc33`). Full suite now passes (`Ran 185 tests, OK (skipped=1)`, exit 0).
 
 ## 9. Commits created by this update
 
 - `e936116` — `CI: install test Python dependencies for source validation`
 - `3aec78e` — `CI: add race-enabled Go validation job`
+- `8898126` — `Docs: record RC14 qualification update and cross-machine package`
+- `0e6cc33` — `Tests: make MCP stdio integration tests deterministic on Windows`
 
 No push/tag/publish performed.
