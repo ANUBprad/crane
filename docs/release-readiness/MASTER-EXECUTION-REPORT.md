@@ -99,4 +99,4 @@ The implementation and packaging path are internally consistent and reproducible
 
 See [TEST-ACCEPTANCE-MATRIX.md](TEST-ACCEPTANCE-MATRIX.md), [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md), [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md), and [RELEASE-MANIFEST.md](RELEASE-MANIFEST.md).
 
-**2026-12-22 qualification update:** [RC14-QUALIFICATION-UPDATE-2026-12-22.md](RC14-QUALIFICATION-UPDATE-2026-12-22.md) records CI remediation commits, Windows 11 host acceptance-harness PASS, race-job addition (NOT RUN), full Python suite PASS (`185 tests, OK (skipped=1)` after MCP stdio test determinism fix `0e6cc33`), and remaining blocked/not-run gates.
+**2026-12-22 qualification update:** [RC14-QUALIFICATION-UPDATE-2026-12-22.md](RC14-QUALIFICATION-UPDATE-2026-12-22.md) records CI remediation commits, Windows 11 host acceptance-harness PASS, race-job addition (NOT RUN), full Python suite PASS (`191 tests, OK (skipped=1)` after MCP stdio test determinism and allowlist security fixes `0e6cc33`, `075a60e`), and remaining blocked/not-run gates.

@@ -59,9 +59,11 @@ No RC14 files were modified, renamed, rebuilt, or regenerated.
 - Python compile: `python -m compileall -q crane` → exit 0.
 - Full Python suite (before fix, same host): `python -m unittest discover -s crane -p "test_*.py" -v` → `Ran 183 tests ... FAILED (failures=9, skipped=1)`, exit 1. Log: `C:\Users\ANUBHAV\AppData\Local\Temp\crane-py-full.log`.
 - Root cause (all 9): MCP stdio integration tests hardcoded `command: "python"`. On this Windows host, `python` resolves to the broken Microsoft Store alias (`C:\Users\ANUBHAV\AppData\Local\Microsoft\WindowsApps\python.exe`) which emits "Python was not found..." and exits; MCP connect therefore failed (`mcp_connect_failed`), causing workflow/tool assertions to fail. Reproduced on clean detached worktree at HEAD (same 9 failures). This was a test portability/environment assumption defect (not an MCP product/runtime defect).
-- Fix (commit `0e6cc33`): tests now use `sys.executable`; `crane/mcp_runtime/__init__.py` allowlist now accepts an absolute/relative stdio command path when its basename is allowlisted (security policy unchanged). Regression test added: `crane.mcp_runtime.test_manager.StdioAllowlistTest`.
-- Affected modules after fix: `python -m unittest crane.python_runtime.test_mcp_workflow crane.python_runtime.test_multi_mcp_orchestration` → `Ran 32 tests in 43.298s`, `OK`, exit 0.
-- Full Python suite after fix: `python -m compileall -q crane` exit 0; `python -m unittest discover -s crane -p "test_*.py"` → `Ran 185 tests in 63.560s`, `OK (skipped=1)`, exit 0.
+- Initial fix (commit `0e6cc33`): tests now use `sys.executable`. A first allowlist change used basename matching, which was rejected in pre-push security review as an executable path-substitution weakness.
+- Security fix (commit `075a60e`): `crane/mcp_runtime/__init__.py` now enforces canonical executable identity. Bare allowlist entries remain PATH-resolved; path-like commands must resolve (including symlink/junction resolution) to an explicitly allowlisted executable identity, re-checked at launch against the server workspace cwd. Tests explicitly allowlist `sys.executable`. Regression coverage: `crane.mcp_runtime.test_manager.StdioAllowlistSecurityTest` (8 tests: explicit trusted path, relative path + launch re-check, disallowed executable, untrusted-directory basename, Windows `.exe` case variations, paths with spaces, junction/symlink resolution, PATH compatibility).
+- Affected modules after fix: `python -m unittest crane.python_runtime.test_mcp_workflow crane.python_runtime.test_multi_mcp_orchestration` → `Ran 32 tests in 25.707s`, `OK`, exit 0.
+- Security regression tests: `python -m unittest crane.mcp_runtime.test_manager.StdioAllowlistSecurityTest -v` → `Ran 8 tests in 0.480s`, `OK`, exit 0.
+- Full Python suite after fix: `python -m compileall -q crane` exit 0; `python -m unittest discover -s crane -p "test_*.py" -v` → `Ran 191 tests in 41.824s`, `OK (skipped=1)`, exit 0.
 - Desktop: `npm run typecheck` → exit 0; `npm run build` → exit 0.
 
 ## 4. Go validation (PASS) / race gate (NOT RUN locally)
@@ -73,7 +75,7 @@ Environment for Go runs: `CRANE_PYTHON`/`CRANE_PYTHON_HOME` set to real Python (
 
 **Race detector (BLOCKED locally / CI job added, not executed):**
 - Local: `CGO_ENABLED=0`; no gcc/clang/MSYS2/TDM-GCC. Race command not run.
-- Fix: commit `3aec78e` added job `race` (`Go race detector`) to existing `.github/workflows/windows-ci.yml` on `ubuntu-24.04` with Go from `go.mod`, Python 3.12.7, locked deps, explicit `go env CGO_ENABLED` / `gcc --version` evidence, and exact command: `go test -race ./supervisor/... ./localapi/... ./mcpruntime/...`.
+- Fix: commit `3aec78e` added job `race` (`Go race detector`) to existing `.github/workflows/windows-ci.yml` on `ubuntu-24.04` with Go from `go.mod`, Python 3.12.7, locked deps, explicit `go env CGO_ENABLED` / `gcc --version` evidence, and exact command: `go test -race ./supervisor/... ./localapi/... ./mcpruntime/...`. Commit `075a60e` set job-level `CGO_ENABLED: "1"` so printed evidence matches the race step.
 - Status: **NOT RUN** (no push/workflow execution). Do not mark PASS until the workflow succeeds.
 
 ## 5. Windows 11 acceptance on this host (PASS, not clean-machine)
@@ -119,8 +121,8 @@ No certificate acquisition, signing, or private-key access/export was performed 
 - **NOT RUN:** Clean physical Windows 10/11 x64 acceptance.
 - **NOT RUN:** Cross-machine reproducibility.
 - **NOT RUN:** Controlled release host/publish.
-- **NOT VERIFIED:** Offline/no-egress instrumentation; live MCP Streamable HTTP connect/discover; interactive approval prompt end-to-end on clean machine.
-- **Resolved (2026-12-22, post-update):** the 9 MCP workflow/orchestration Python failures were caused by tests hardcoding `python` (Windows Store alias on this host). Fixed by using `sys.executable` in tests and allowing allowlisted stdio basenames for absolute paths (`0e6cc33`). Full suite now passes (`Ran 185 tests, OK (skipped=1)`, exit 0).
+- **NOT VERIFIED:** Offline/no-egress instrumentation; live MCP Streamable HTTP against external servers; interactive approval prompt end-to-end on clean machine. Loopback MCP stdio and Streamable HTTP connect/discover/invoke are PASS in the Python integration suite.
+- **Resolved (2026-12-22, post-update):** the 9 MCP workflow/orchestration Python failures were caused by tests hardcoding `python` (Windows Store alias on this host). Fixed by using `sys.executable` in tests and enforcing canonical executable identity in the stdio allowlist (`0e6cc33`, `075a60e`). Full suite now passes (`Ran 191 tests, OK (skipped=1)`, exit 0).
 
 ## 9. Commits created by this update
 
@@ -128,5 +130,7 @@ No certificate acquisition, signing, or private-key access/export was performed 
 - `3aec78e` — `CI: add race-enabled Go validation job`
 - `8898126` — `Docs: record RC14 qualification update and cross-machine package`
 - `0e6cc33` — `Tests: make MCP stdio integration tests deterministic on Windows`
+- `c95a935` — `Docs: record full Python suite pass and signing toolchain findings`
+- `075a60e` — `Security: enforce canonical executable identity in MCP stdio allowlist`
 
 No push/tag/publish performed.
