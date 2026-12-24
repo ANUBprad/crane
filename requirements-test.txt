@@ -1,4 +1,7 @@
 # Test-only Python dependencies for CI/source validation.
 # Production packaged-runtime dependencies remain in requirements.lock.txt.
 # Install into the same interpreter after the locked production dependencies.
+# fastapi is required here because generated-project validation runs pytest
+# against generated FastAPI apps in this same interpreter.
 pytest==9.2.0
+fastapi==0.162.5
