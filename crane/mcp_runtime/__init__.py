@@ -46,6 +46,12 @@ MIN_TIMEOUT_SECONDS = 0.1
 MAX_CONNECT_TIMEOUT_SECONDS = 30.0
 MAX_INVOCATION_TIMEOUT_SECONDS = 300.0
 
+# The MCP stdio_client gives a server 2.0s to exit before terminating its
+# process tree. Let the SDK/AnyIO exit stack complete that shutdown without
+# injecting a cancellation, but keep the wait explicitly bounded.
+_WORKER_CLEANUP_TIMEOUT_SECONDS = 4.0
+_WORKER_CANCEL_TIMEOUT_SECONDS = 0.5
+
 POLICY_ALLOWED = "allowed"
 POLICY_APPROVAL_REQUIRED = "approval_required"
 POLICY_BLOCKED = "blocked"
@@ -540,6 +546,9 @@ class _ManagedServer:
         self.ready_event: Optional[asyncio.Event] = None
         self.startup_error: Optional[BaseException] = None
         self.cleaning_up: bool = False
+        # Retained until cleanup completion is established, so repeated
+        # close_all() calls cannot report success after a failed shutdown.
+        self.cleanup_error: Optional[MCPError] = None
 
     def clear(self) -> None:
         self.session = None
@@ -550,6 +559,7 @@ class _ManagedServer:
         self.ready_event = None
         self.startup_error = None
         self.cleaning_up = False
+        self.cleanup_error = None
 
 
 def classify_tool(tool: MCPTool) -> str:
@@ -846,8 +856,7 @@ class MCPManager:
             managed.connected = False
             managed.session = None
             managed.stack = None
-            with contextlib.suppress(BaseException):
-                await stack.aclose()
+            await stack.aclose()
 
     @staticmethod
     def _consume_task_result(task: asyncio.Task[None]) -> None:
@@ -856,34 +865,77 @@ class MCPManager:
         with contextlib.suppress(BaseException):
             task.result()
 
+    @staticmethod
+    def _record_cleanup_error(managed: _ManagedServer, error: MCPError) -> MCPError:
+        managed.cleanup_error = error
+        return error
+
+    def _check_worker_cleanup(self, managed: _ManagedServer, task: asyncio.Task[None]) -> None:
+        # A cancelled worker never proved that its SDK/AnyIO context finished
+        # closing the subprocess and pipes, even though task.done() is True.
+        if task.cancelled():
+            raise self._record_cleanup_error(
+                managed,
+                MCPError(
+                    "mcp_cleanup_cancelled",
+                    f"MCP worker for {managed.config.server_id} was cancelled before cleanup completed",
+                ),
+            )
+        error = task.exception()
+        if error is not None:
+            if isinstance(error, MCPError):
+                raise self._record_cleanup_error(managed, error)
+            raise self._record_cleanup_error(
+                managed,
+                MCPError(
+                    "mcp_cleanup_failed",
+                    redact(f"MCP worker cleanup failed: {type(error).__name__}: {error}"),
+                ),
+            ) from error
+
     async def _stop_worker_locked(self, managed: _ManagedServer) -> None:
+        if managed.cleanup_error is not None:
+            raise managed.cleanup_error
         task = managed.worker_task
         stop_event = managed.stop_event
         if stop_event is not None:
             stop_event.set()
-        if task is None or task is asyncio.current_task():
+        if task is None:
             return
+        if task is asyncio.current_task():
+            raise self._record_cleanup_error(
+                managed,
+                MCPError(
+                    "mcp_cleanup_incomplete",
+                    f"Cannot await MCP worker for {managed.config.server_id} from within that worker",
+                ),
+            )
+        if task.done():
+            self._check_worker_cleanup(managed, task)
+            return
+        # Cancelling an anyio/MCP stdio transport while its SDK shutdown is in
+        # progress interrupts process-tree termination and leaks pipes and
+        # child processes. Give the worker a bounded window to finish its own
+        # context-manager cleanup before any cancellation is injected.
+        done, _ = await asyncio.wait({task}, timeout=_WORKER_CLEANUP_TIMEOUT_SECONDS)
+        if task in done:
+            self._check_worker_cleanup(managed, task)
+            return
+        task.cancel()
+        await asyncio.wait({task}, timeout=_WORKER_CANCEL_TIMEOUT_SECONDS)
         if task.done():
             self._consume_task_result(task)
-            return
-        # asyncio.wait_for cancels the task on timeout. Cancelling an anyio
-        # transport while its SDK shutdown is in progress leaves the process
-        # waiting behind a shielded close, so wait without cancelling first.
-        grace = min(2.0, max(0.5, managed.config.connect_timeout_seconds))
-        done, _ = await asyncio.wait({task}, timeout=managed.config.connect_timeout_seconds)
-        if task not in done:
-            if managed.cleaning_up:
-                # The SDK owns process termination; give it a bounded grace
-                # period to finish without injecting another cancellation.
-                await asyncio.wait({task}, timeout=grace)
-            else:
-                task.cancel()
-                await asyncio.wait({task}, timeout=grace)
-        if not task.done():
-            task.cancel()
-            task.add_done_callback(self._consume_task_result)
         else:
-            self._consume_task_result(task)
+            task.add_done_callback(self._consume_task_result)
+        # Cancellation during SDK shutdown cannot prove the subprocess and
+        # pipes closed, so never report successful closure in this path.
+        raise self._record_cleanup_error(
+            managed,
+            MCPError(
+                "mcp_cleanup_timeout",
+                f"MCP worker for {managed.config.server_id} did not finish cleanup within the bound",
+            ),
+        )
 
     async def _disconnect_locked(self, managed: _ManagedServer) -> None:
         managed.connected = False
@@ -891,8 +943,24 @@ class MCPManager:
         await self._stop_worker_locked(managed)
         if stack is not None and managed.worker_task is None:
             # Legacy path for injected/fake sessions without a lifecycle task.
-            with contextlib.suppress(Exception, asyncio.CancelledError):
+            try:
                 await stack.aclose()
+            except asyncio.CancelledError as exc:
+                raise self._record_cleanup_error(
+                    managed,
+                    MCPError(
+                        "mcp_cleanup_cancelled",
+                        f"MCP cleanup for {managed.config.server_id} was cancelled before completion",
+                    ),
+                ) from exc
+            except Exception as exc:
+                raise self._record_cleanup_error(
+                    managed,
+                    MCPError(
+                        "mcp_cleanup_failed",
+                        redact(f"MCP cleanup failed: {type(exc).__name__}: {exc}"),
+                    ),
+                ) from exc
         managed.clear()
 
     async def discover(self, server_id: str) -> List[MCPToolRecord]:
@@ -957,14 +1025,21 @@ class MCPManager:
 
     async def remove(self, server_id: str) -> None:
         async with self._lock:
-            managed = self._servers.pop(server_id, None)
+            managed = self._servers.get(server_id)
             if managed is not None:
                 await self._disconnect_locked(managed)
+                self._servers.pop(server_id, None)
 
     async def close_all(self) -> None:
+        failures: List[MCPError] = []
         async with self._lock:
             for managed in list(self._servers.values()):
-                await self._disconnect_locked(managed)
+                try:
+                    await self._disconnect_locked(managed)
+                except MCPError as exc:
+                    failures.append(exc)
+        if failures:
+            raise failures[0]
 
     @staticmethod
     def _exception_chain(exc: BaseException) -> List[BaseException]:

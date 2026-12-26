@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import contextlib
 import json
 import os
 import shutil
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 from typing import Dict, List, Optional, Tuple
@@ -417,6 +420,270 @@ class StdioLifecycleTest(unittest.TestCase):
             self.assertLess(elapsed, 6.0)
             self.assertTrue(all(task.done() for task in leftovers))
 
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if sys.platform == "win32":
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    @staticmethod
+    def _capture_resource_issues(action) -> Tuple[List[str], List[str]]:
+        unraisable: List[str] = []
+        original_hook = sys.unraisablehook
+
+        def hook(args: object) -> None:
+            unraisable.append(str(getattr(args, "exc_value", args)))
+
+        sys.unraisablehook = hook
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                action()
+                for _ in range(3):
+                    gc.collect()
+        finally:
+            sys.unraisablehook = original_hook
+        leaked = [
+            str(w.message) for w in caught
+            if issubclass(w.category, ResourceWarning)
+            and ("unclosed" in str(w.message) or "still running" in str(w.message))
+        ]
+        finalizer_errors = [
+            message for message in unraisable
+            if "I/O operation on closed pipe" in message or "Event loop is closed" in message
+        ]
+        return leaked, finalizer_errors
+
+    def test_close_all_completes_worker_and_stdio_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pid_file = Path(temp_dir) / "server.pid"
+            script = Path(temp_dir) / "sleep_server.py"
+            script.write_text(
+                "import os, time\n"
+                f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "time.sleep(8)\n",
+                encoding="utf-8",
+            )
+            manager = MCPManager(task_id="stdio-close-all")
+            config = MCPServerConfig.from_dict({
+                "server_id": "slow-stdio",
+                "name": "Slow stdio",
+                "transport": "stdio",
+                "command": "python",
+                "args": [str(script)],
+                "connect_timeout_seconds": 0.3,
+                "invocation_timeout_seconds": 1,
+            })
+            def run_sync() -> None:
+                async def run() -> None:
+                    started = time.monotonic()
+                    with self.assertRaises(MCPError):
+                        await manager.connect(config)
+                    self.assertLess(time.monotonic() - started, 6.0)
+                    self.assertTrue(pid_file.is_file(), "stdio server never started")
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    self.assertNotEqual(pid, os.getpid())
+                    workers = [
+                        task for task in asyncio.all_tasks()
+                        if task is not asyncio.current_task()
+                        and task.get_name().startswith("crane-mcp-")
+                    ]
+                    close_started = time.monotonic()
+                    await manager.close_all()
+                    self.assertLess(time.monotonic() - close_started, 6.0)
+                    self.assertTrue(
+                        all(task.done() for task in workers),
+                        "close_all() returned with worker still pending",
+                    )
+                    leftovers = [
+                        task for task in asyncio.all_tasks()
+                        if task is not asyncio.current_task()
+                        and task.get_name().startswith("crane-mcp-")
+                    ]
+                    self.assertEqual(leftovers, [])
+                    self.assertFalse(
+                        self._pid_alive(pid),
+                        f"stdio subprocess {pid} still running after close_all()",
+                    )
+                    await manager.close_all()
+                    self.assertFalse(
+                        self._pid_alive(pid),
+                        f"stdio subprocess {pid} still running after repeated close_all()",
+                    )
+
+                asyncio.run(run())
+
+            leaked, finalizer_errors = self._capture_resource_issues(run_sync)
+            self.assertEqual(leaked, [], f"unclosed subprocess resources: {leaked}")
+            self.assertEqual(finalizer_errors, [], f"finalizer errors: {finalizer_errors}")
+
+    def test_close_all_surfaces_cleanup_timeout_for_pending_worker(self) -> None:
+        async def run() -> None:
+            manager = MCPManager(task_id="cleanup-bound")
+            config = MCPServerConfig.from_dict({
+                "server_id": "stuck-stdio",
+                "name": "Stuck stdio",
+                "transport": "stdio",
+                "command": "python",
+            })
+            manager.add_config(config)
+            managed = manager._servers["stuck-stdio"]
+            block = asyncio.Event()
+
+            async def stuck_worker() -> None:
+                await block.wait()
+
+            managed.worker_task = asyncio.create_task(stuck_worker(), name="crane-mcp-stuck-stdio")
+            with mock.patch("crane.mcp_runtime._WORKER_CLEANUP_TIMEOUT_SECONDS", 0.05), \
+                    mock.patch("crane.mcp_runtime._WORKER_CANCEL_TIMEOUT_SECONDS", 0.05):
+                with self.assertRaises(MCPError) as ctx:
+                    await manager.close_all()
+                self.assertEqual(ctx.exception.code, "mcp_cleanup_timeout")
+                with self.assertRaises(MCPError) as retry:
+                    await manager.close_all()
+                self.assertEqual(retry.exception.code, "mcp_cleanup_timeout")
+            self.assertIs(manager._servers["stuck-stdio"].worker_task, managed.worker_task)
+            self.assertTrue(managed.worker_task.done())
+
+        asyncio.run(run())
+
+    def test_close_all_surfaces_cancelled_worker(self) -> None:
+        async def run() -> None:
+            manager = MCPManager(task_id="cancelled-cleanup")
+            config = MCPServerConfig.from_dict({
+                "server_id": "cancelled-stdio",
+                "name": "Cancelled stdio",
+                "transport": "stdio",
+                "command": "python",
+            })
+            manager.add_config(config)
+            managed = manager._servers["cancelled-stdio"]
+            managed.stop_event = asyncio.Event()
+            managed.ready_event = asyncio.Event()
+
+            async def worker() -> None:
+                assert managed.stop_event is not None
+                await managed.stop_event.wait()
+                await asyncio.Event().wait()
+
+            async def cancel_when_stopping() -> None:
+                assert managed.stop_event is not None
+                await managed.stop_event.wait()
+                assert managed.worker_task is not None
+                managed.worker_task.cancel()
+
+            managed.worker_task = asyncio.create_task(worker(), name="crane-mcp-cancelled-stdio")
+            canceller = asyncio.create_task(cancel_when_stopping())
+            try:
+                with self.assertRaises(MCPError) as ctx:
+                    await manager.close_all()
+                self.assertEqual(ctx.exception.code, "mcp_cleanup_cancelled")
+                with self.assertRaises(MCPError) as retry:
+                    await manager.close_all()
+                self.assertEqual(retry.exception.code, "mcp_cleanup_cancelled")
+                self.assertIs(manager._servers["cancelled-stdio"].worker_task, managed.worker_task)
+            finally:
+                canceller.cancel()
+
+        asyncio.run(run())
+
+    def test_close_all_propagates_worker_cleanup_exception(self) -> None:
+        async def run() -> None:
+            manager = MCPManager(task_id="worker-cleanup-error")
+            config = MCPServerConfig.from_dict({
+                "server_id": "failing-stdio",
+                "name": "Failing stdio",
+                "transport": "stdio",
+                "command": "python",
+            })
+            manager.add_config(config)
+            managed = manager._servers["failing-stdio"]
+            managed.stop_event = asyncio.Event()
+            managed.ready_event = asyncio.Event()
+
+            async def failing_worker() -> None:
+                assert managed.stop_event is not None
+                await managed.stop_event.wait()
+                raise RuntimeError("cleanup boom")
+
+            managed.worker_task = asyncio.create_task(failing_worker(), name="crane-mcp-failing-stdio")
+            with self.assertRaises(MCPError) as ctx:
+                await manager.close_all()
+            self.assertEqual(ctx.exception.code, "mcp_cleanup_failed")
+            self.assertIs(manager._servers["failing-stdio"].worker_task, managed.worker_task)
+            with self.assertRaises(MCPError) as retry:
+                await manager.close_all()
+            self.assertEqual(retry.exception.code, "mcp_cleanup_failed")
+
+        asyncio.run(run())
+
+    def test_close_all_propagates_legacy_stack_cleanup_exception(self) -> None:
+        class _FailingStack:
+            async def aclose(self) -> None:
+                raise RuntimeError("stack boom")
+
+        async def run() -> None:
+            manager = MCPManager(task_id="legacy-cleanup-error")
+            config = MCPServerConfig.from_dict({
+                "server_id": "legacy-stdio",
+                "name": "Legacy stdio",
+                "transport": "stdio",
+                "command": "python",
+            })
+            manager.add_config(config)
+            managed = manager._servers["legacy-stdio"]
+            managed.stack = _FailingStack()  # type: ignore[assignment]
+            with self.assertRaises(MCPError) as ctx:
+                await manager.close_all()
+            self.assertEqual(ctx.exception.code, "mcp_cleanup_failed")
+            self.assertIs(manager._servers["legacy-stdio"].stack, managed.stack)
+            with self.assertRaises(MCPError) as retry:
+                await manager.close_all()
+            self.assertEqual(retry.exception.code, "mcp_cleanup_failed")
+
+        asyncio.run(run())
+
+    def test_close_all_rejects_cleanup_from_own_worker(self) -> None:
+        async def run() -> None:
+            manager = MCPManager(task_id="self-worker-cleanup")
+            config = MCPServerConfig.from_dict({
+                "server_id": "self-stdio",
+                "name": "Self stdio",
+                "transport": "stdio",
+                "command": "python",
+            })
+            manager.add_config(config)
+            manager._servers["self-stdio"].worker_task = asyncio.current_task()
+            with self.assertRaises(MCPError) as ctx:
+                await manager.close_all()
+            self.assertEqual(ctx.exception.code, "mcp_cleanup_incomplete")
+
+        asyncio.run(run())
+
 
 class HTTPAuthConfigurationTest(unittest.TestCase):
     def test_http_auth_token_reference_is_private_and_resolved_at_connect(self) -> None:
@@ -620,6 +887,17 @@ class StdioAllowlistSecurityTest(unittest.TestCase):
         target.write_text("", encoding="utf-8")
         return target
 
+    @contextlib.contextmanager
+    def _isolated_path(self):
+        """Create a temporary directory with placeholder python.exe, pythonw.exe, node.exe
+        and yield a PATH string that isolates those basenames from the system PATH.
+        The temporary directory is guaranteed cleanup when the context manager exits."""
+        with tempfile.TemporaryDirectory(prefix="crane_allowlist_test_") as tmp:
+            for name in ("python.exe", "pythonw.exe", "node.exe"):
+                (Path(tmp) / name).write_text("")
+            isolated = str(tmp) + os.pathsep + os.environ.get("PATH", "")
+            yield isolated
+
     def test_explicit_trusted_python_path_allowed(self) -> None:
         with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
             self.assertEqual(self._config(sys.executable).command, sys.executable)
@@ -642,11 +920,12 @@ class StdioAllowlistSecurityTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
 
     def test_disallowed_executable_rejected(self) -> None:
-        with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
-            for command in (sys.executable, r"C:\tools\evil.exe", "/usr/bin/env"):
-                with self.subTest(command=command), self.assertRaises(MCPError) as ctx:
-                    self._config(command)
-                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+        with self._isolated_path() as isolated:
+            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node", "PATH": isolated}):
+                for command in (sys.executable, r"C:\tools\evil.exe", "/usr/bin/env"):
+                    with self.subTest(command=command), self.assertRaises(MCPError) as ctx:
+                        self._config(command)
+                    self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
 
     def test_allowed_basename_in_untrusted_directory_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -690,13 +969,18 @@ class StdioAllowlistSecurityTest(unittest.TestCase):
                 except OSError as exc:
                     self.skipTest(f"symlink creation unavailable: {exc}")
             via_link = link / Path(sys.executable).name
-            self.assertEqual(_canonical_stdio_path(via_link), _canonical_stdio_path(sys.executable))
-            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable}):
-                self.assertEqual(self._config(str(via_link)).command, str(via_link))
-            with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):
-                with self.assertRaises(MCPError) as ctx:
-                    self._config(str(via_link))
-                self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
+            with self._isolated_path() as isolated:
+                # When the explicit trusted sys.executable path is included, the junction
+                # alias must be accepted because it canonicalises to the same identity.
+                with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node," + sys.executable, "PATH": isolated}):
+                    self.assertEqual(self._config(str(via_link)).command, str(via_link))
+                # When only bare python,pythonw,node entries are included, the junction
+                # alias must be rejected because it resolves through the isolated python.exe
+                # which is a different identity from the test interpreter's sys.executable.
+                with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node", "PATH": isolated}):
+                    with self.assertRaises(MCPError) as ctx:
+                        self._config(str(via_link))
+                    self.assertEqual(ctx.exception.code, "mcp_executable_not_allowed")
 
     def test_path_based_resolution_and_bare_compatibility(self) -> None:
         with mock.patch.dict(os.environ, {"CRANE_MCP_ALLOWED_COMMANDS": "python,pythonw,node"}):

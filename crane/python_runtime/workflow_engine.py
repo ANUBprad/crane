@@ -3596,20 +3596,26 @@ async def node_verify(raw: Dict[str, Any]) -> Dict[str, Any]:
     grounded_output = str(final.get("model_output") or "").strip()
     # Preserve compatibility for existing tests/consumers: top-level result includes model_output and tool_calls
     model_output = grounded_output
-    # Prefer last model output text when available, but only when the execution
-    # status supports a successful or partial claim. If the task failed or is
-    # partially completed, the model_output must remain grounded in evidence.
+    # Preserve the original model output from persistent_state for diagnostics;
+    # it must NOT override the authoritative execution state when the task has
+    # failed or only partially completed. If the model claims success while tools
+    # have failed, the structured state prevails.
     last_model = state.persistent_state.get("last_model_output")
-    if (
-        isinstance(last_model, dict)
-        and str(last_model.get("model_output") or "").strip()
-        and state.execution_status in {
-            ExecutionStatus.FULLY_COMPLETED.value,
+    if isinstance(last_model, dict) and str(last_model.get("model_output") or "").strip():
+        # When the task failed or is only partially completed, the model_output must
+        # remain grounded in the evidence from tool outputs and evaluation results.
+        # Do not allow the model prose to claim success over failed tool records.
+        if state.execution_status in {
+            ExecutionStatus.FAILED.value,
             ExecutionStatus.PARTIALLY_COMPLETED.value,
-        }
-    ):
-        model_output = str(last_model.get("model_output")).strip()
-        final["model_output"] = model_output
+        }:
+            # Keep the evidence-grounded model_output; do not replace with model prose.
+            pass
+        else:
+            # For fully completed or other statuses, model output may reflect the
+            # model's explanation grounded in the evidence.
+            model_output = str(last_model.get("model_output")).strip()
+            final["model_output"] = model_output
     if (
         state.execution_status == ExecutionStatus.FULLY_COMPLETED.value
         and state.tool_outputs
