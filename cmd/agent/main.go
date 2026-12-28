@@ -382,9 +382,6 @@ func runStart(args []string, stdout, stderr io.Writer) error {
 	if err := runtimeenv.EnsureDataDirectories(); err != nil {
 		return err
 	}
-	if err := assertLocalAPIPortAvailable(); err != nil {
-		return err
-	}
 	client, err := localclient.New()
 	if err != nil {
 		return err
@@ -395,6 +392,12 @@ func runStart(args []string, stdout, stderr io.Writer) error {
 	if err == nil && health.Supervisor {
 		fmt.Fprintln(stdout, "CRANE supervisor is already running.")
 		return nil
+	}
+	// Only claim the API port when no healthy supervisor answered. Checking
+	// availability first incorrectly rejects an idempotent start request when
+	// this installation's supervisor is already listening on the port.
+	if err := assertLocalAPIPortAvailable(); err != nil {
+		return err
 	}
 	executable, err := os.Executable()
 	if err != nil {
