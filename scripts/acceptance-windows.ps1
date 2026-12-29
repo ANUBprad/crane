@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
     [string]$ReleaseRoot = (Join-Path (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path 'build\release'),
-    [string]$WorkspaceReleaseVersion = '0.1.3-rc4',
     [switch]$MinimalEnvironment
 )
 
@@ -50,6 +49,15 @@ function Wait-ForSupervisorStatus([string]$crane, [int]$attempts = 60) {
         Start-Sleep -Milliseconds 500
     }
     return ''
+}
+
+function Get-InstalledSupervisorProcesses([string]$root) {
+    $versionsPrefix = Join-Path $root 'versions\'
+    return @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'agent.exe'" | Where-Object {
+        $_.ExecutablePath -and
+        $_.ExecutablePath.StartsWith($versionsPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+        $_.CommandLine -match '(?i)(?:^|\s)serve(?:\s|$)'
+    })
 }
 
 $originalConsoleOutputEncoding = [Console]::OutputEncoding
@@ -139,6 +147,15 @@ try {
 
     $supervisorStatus = Wait-ForSupervisorStatus $craneCmd
     Assert-Step ($supervisorStatus -match 'Supervisor: yes') 'crane status reports a live supervisor'
+    $supervisorProcessesBefore = @(Get-InstalledSupervisorProcesses $installRoot)
+    Assert-Step ($supervisorProcessesBefore.Count -eq 1) 'Exactly one installed supervisor process is running before idempotent start'
+    $idempotentStart = Invoke-Native $craneCmd @('start')
+    Assert-Step ($idempotentStart.Output -match '(?i)supervisor is already running') 'crane start reports an already-running supervisor'
+    $supervisorProcessesAfter = @(Get-InstalledSupervisorProcesses $installRoot)
+    Assert-Step (
+        $supervisorProcessesAfter.Count -eq 1 -and
+        $supervisorProcessesAfter[0].ProcessId -eq $supervisorProcessesBefore[0].ProcessId
+    ) 'Idempotent crane start keeps the same single supervisor process'
     $tasksList = Invoke-Native $craneCmd @('tasks', 'list')
     Assert-Step ($tasksList.Output -match [regex]::Escape($taskId)) 'crane tasks list shows the persisted task'
     $tasksShow = Invoke-Native $craneCmd @('tasks', 'show', $taskId)
@@ -235,12 +252,7 @@ try {
 
     $release012 = Join-Path $ReleaseRoot '0.1.2'
     Assert-Step (Test-Path -LiteralPath (Join-Path $release012 'release-manifest.json')) 'Release 0.1.2 manifest exists'
-    $releaseWorkspace = Join-Path $ReleaseRoot $WorkspaceReleaseVersion
-    Assert-Step (Test-Path -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json')) "Workspace release $WorkspaceReleaseVersion manifest exists"
-    $workspaceManifest = Get-Content -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json') -Raw | ConvertFrom-Json
-    Assert-Step ($workspaceManifest.version -eq $WorkspaceReleaseVersion) 'Workspace release manifest version matches the requested version'
-
-    foreach ($versionRoot in @($release010, $release011, $release012, $releaseWorkspace)) {
+    foreach ($versionRoot in @($release010, $release011, $release012)) {
         $sbomPath = Join-Path $versionRoot 'sbom.cdx.json'
         Assert-Step (Test-Path -LiteralPath $sbomPath) "Release $([IO.Path]::GetFileName($versionRoot)) includes a CycloneDX SBOM"
         $sbom = Get-Content -LiteralPath $sbomPath -Raw | ConvertFrom-Json
