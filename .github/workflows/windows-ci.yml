@@ -222,7 +222,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          ./scripts/acceptance-windows.ps1 -ReleaseRoot $env:CRANE_ACCEPTANCE_RELEASE_ROOT
+          ./scripts/acceptance-windows.ps1 -ReleaseRoot $env:CRANE_ACCEPTANCE_RELEASE_ROOT -MinimalEnvironment
 
       - name: Upload Windows release and logs
         if: always()
