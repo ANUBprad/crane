@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ReleaseRoot = (Join-Path (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path 'build\release'),
+    [string]$WorkspaceReleaseVersion = '0.1.2',
     [switch]$MinimalEnvironment
 )
 
@@ -252,6 +253,10 @@ try {
 
     $release012 = Join-Path $ReleaseRoot '0.1.2'
     Assert-Step (Test-Path -LiteralPath (Join-Path $release012 'release-manifest.json')) 'Release 0.1.2 manifest exists'
+    $releaseWorkspace = Join-Path $ReleaseRoot $WorkspaceReleaseVersion
+    Assert-Step (Test-Path -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json')) "Workspace release $WorkspaceReleaseVersion manifest exists"
+    $workspaceManifest = Get-Content -LiteralPath (Join-Path $releaseWorkspace 'release-manifest.json') -Raw | ConvertFrom-Json
+    Assert-Step ($workspaceManifest.version -eq $WorkspaceReleaseVersion) 'Workspace release manifest version matches the requested version'
     foreach ($versionRoot in @($release010, $release011, $release012)) {
         $sbomPath = Join-Path $versionRoot 'sbom.cdx.json'
         Assert-Step (Test-Path -LiteralPath $sbomPath) "Release $([IO.Path]::GetFileName($versionRoot)) includes a CycloneDX SBOM"
