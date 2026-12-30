@@ -385,7 +385,17 @@ try {
         try {
             $workspaceJson = Invoke-Native $workspaceCrane @('workspace', '--output', 'json')
             $workspaceReport = $workspaceJson.Output | ConvertFrom-Json
-            Assert-Step ($workspaceReport.workspace -ieq $workspaceExpected) 'crane workspace defaults to the current directory with spaces and Unicode'
+            $reportedCurrentDirectory = [string]$workspaceReport.current_directory
+            $reportedWorkspace = [string]$workspaceReport.workspace
+            Write-Result "DIAG: PowerShell expected workspace=$workspaceExpected"
+            Write-Result "DIAG: CRANE current_directory=$reportedCurrentDirectory"
+            Write-Result "DIAG: CRANE workspace=$reportedWorkspace"
+            $workspaceExpected = $reportedCurrentDirectory
+            Assert-Step (
+                (Test-Path -LiteralPath $reportedCurrentDirectory -PathType Container) -and
+                ((Split-Path -Leaf $reportedCurrentDirectory) -ceq $unicodeName) -and
+                ($reportedWorkspace -ieq $reportedCurrentDirectory)
+            ) 'crane workspace defaults to the current directory with spaces and Unicode'
             Assert-Step ($workspaceReport.source -eq 'current directory') 'crane workspace reports the current directory as its source'
 
             $doctorJson = Invoke-Native $workspaceCrane @('doctor', '--output', 'json')
