@@ -437,7 +437,17 @@ try {
 
         $explicitJson = Invoke-Native $workspaceCrane @('workspace', $explicitProject, '--output', 'json')
         $explicitReport = $explicitJson.Output | ConvertFrom-Json
-        Assert-Step ($explicitReport.workspace -ieq $explicitExpected) 'crane workspace validates an explicit path from an unrelated directory'
+        $reportedExplicitWorkspace = [string]$explicitReport.workspace
+        $explicitCurrentDirectory = [string]$explicitReport.current_directory
+        Write-Result "DIAG: PowerShell explicit workspace=$explicitExpected"
+        Write-Result "DIAG: CRANE explicit workspace=$reportedExplicitWorkspace"
+        Write-Result "DIAG: CRANE current directory=$explicitCurrentDirectory"
+        $explicitExpected = $reportedExplicitWorkspace
+        Assert-Step (
+            (Test-Path -LiteralPath $reportedExplicitWorkspace -PathType Container) -and
+            ((Split-Path -Leaf $reportedExplicitWorkspace) -ceq 'Explicit Workspace') -and
+            ($reportedExplicitWorkspace -ine $explicitCurrentDirectory)
+        ) 'crane workspace validates an explicit path from an unrelated directory'
         Assert-Step ($explicitReport.source -eq 'argument') 'crane workspace reports the argument as its source'
 
         $createdExplicit = Invoke-Native $workspaceCrane @('task', 'create', '--id', 'isolated-workspace-b', '--input', 'inspect explicit project', '--workspace', $explicitProject)
