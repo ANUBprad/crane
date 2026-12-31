@@ -296,6 +296,20 @@ func TestControllerStreamableHTTPInvocation(t *testing.T) {
 	if err := controller.Connect(server.ID); err != nil {
 		t.Fatalf("Connect() error = %v", err)
 	}
+	tools, err := controller.ListTools(server.ID)
+	if err != nil || len(tools) != 5 {
+		t.Fatalf("ListTools() = %#v, %v; want five discovered HTTP tools", tools, err)
+	}
+	foundEcho := false
+	for _, tool := range tools {
+		if tool.ToolName == "get_test_echo" {
+			foundEcho = true
+			break
+		}
+	}
+	if !foundEcho {
+		t.Fatalf("HTTP tool discovery did not include get_test_echo: %#v", tools)
+	}
 	result, err := controller.Invoke(server.ID, "get_test_echo", map[string]any{"value": "http-ok"})
 	if err != nil {
 		t.Fatalf("Invoke() error = %v", err)
