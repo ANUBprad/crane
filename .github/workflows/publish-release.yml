@@ -114,6 +114,19 @@ jobs:
             build/release/${{ env.RELEASE_VERSION }}/crane-windows-x64-${{ env.RELEASE_VERSION }}.zip
             build/release/${{ env.RELEASE_VERSION }}/release-manifest.json
 
+      - name: Verify generated build provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path (Join-Path (Join-Path $env:GITHUB_WORKSPACE 'build\release') $env:RELEASE_VERSION) "crane-windows-x64-$env:RELEASE_VERSION.zip"
+          $manifest = Join-Path (Join-Path (Join-Path $env:GITHUB_WORKSPACE 'build\release') $env:RELEASE_VERSION) 'release-manifest.json'
+          gh attestation verify $zip --repo ANUBprad/crane --signer-workflow .github/workflows/publish-release.yml
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP build provenance verification failed.' }
+          gh attestation verify $manifest --repo ANUBprad/crane --signer-workflow .github/workflows/publish-release.yml
+          if ($LASTEXITCODE -ne 0) { throw 'Release manifest provenance verification failed.' }
+
       - name: Publish immutable versioned assets
         uses: softprops/action-gh-release@v2
         with:
