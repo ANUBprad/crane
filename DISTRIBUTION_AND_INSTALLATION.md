@@ -33,6 +33,7 @@ Not validated / external blockers:
 
 - **Clean physical Windows 10/11 x64 acceptance:** not performed. `GET /repos/ANUBprad/crane/actions/runners` returned `total_count: 0`, so the clean Windows 10/11 workflow was not dispatched. GitHub-hosted runner evidence is not a substitute for clean physical Windows 10/11 acceptance.
 - **Authenticode / publisher authenticity:** no legitimate code-signing certificate/credentials are available in this environment. Artifacts are unsigned (`signature.scheme=none`, `signature.status=unverified`). SHA-256/checksum verification provides artifact-integrity evidence, not publisher authenticity.
+- **Cryptographic build provenance:** the tag-triggered release workflow now invokes `actions/attest@v4` to create GitHub/Sigstore build provenance for the release ZIP and manifest. This is configuration only until a future authorized release-tag run completes and both attestations are verified with `gh attestation verify`. No existing RC14 or prior CI artifact is retroactively attested; do not claim provenance for them.
 - **Controlled official release host/domain:** no controlled official release host/domain is verified. Do not publish or claim an official install URL. Remote `http(s)` install sources are opt-in only and must be operator-controlled.
 - **Cross-environment reproducibility:** proven for the current inputs by byte-for-byte equality of seven release artifacts between GitHub-hosted `windows-2025` and `windows-2022` runners. Physical Windows 10/11 cross-machine evidence remains outside this result.
 
@@ -52,7 +53,7 @@ The bootstrap retrieves the latest stable release from the GitHub Releases API, 
 
 The publishing workflow is triggered by pushing a semantic-version tag such as `v0.1.0`. It sets up the pinned Go and Python toolchains, builds the Windows x64 package on a Windows GitHub Actions runner, installs that exact package into an isolated temporary root, runs version/doctor/task/result/uninstall smoke checks, and only then attaches the versioned package and metadata to the GitHub Release. Do not publish a tag until its source commit is intended for release.
 
-**Trust limitation:** artifacts remain unsigned until legitimate Authenticode signing credentials are configured. SHA-256 checks detect corruption/tampering relative to the downloaded manifest; they do not authenticate the publisher. The first public release also requires the GitHub Pages deployment to complete successfully and the public URL to be verified.
+**Trust limitation:** artifacts remain unsigned until legitimate Authenticode signing credentials are configured. SHA-256 checks detect corruption/tampering relative to the downloaded manifest; they do not authenticate the publisher. The tag-triggered release workflow is configured to attest the ZIP and release manifest with GitHub artifact attestations; that provenance remains unproven until an authorized release build generates the attestations and a separate verification command succeeds. The first public release also requires the GitHub Pages deployment to complete successfully and the public URL to be verified.
 
 ## Release source
 
