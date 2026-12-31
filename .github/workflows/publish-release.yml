@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -104,6 +106,13 @@ jobs:
           if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'preserve-user-data') {
             throw 'Publish smoke: uninstall did not preserve user data.'
           }
+
+      - name: Generate build provenance attestations
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            build/release/${{ env.RELEASE_VERSION }}/crane-windows-x64-${{ env.RELEASE_VERSION }}.zip
+            build/release/${{ env.RELEASE_VERSION }}/release-manifest.json
 
       - name: Publish immutable versioned assets
         uses: softprops/action-gh-release@v2
