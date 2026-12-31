@@ -90,6 +90,9 @@ jobs:
       - name: Run Go tests
         run: go test ./... -count=1
 
+      - name: Independently verify MCP stdio and Streamable HTTP discovery and invocation
+        run: go test -v -count=1 ./mcpruntime -run "^(TestControllerStdioServerPolicyAndInvocation|TestControllerStreamableHTTPInvocation)$"
+
       - name: Compile Python runtime
         run: python -m compileall -q crane
 
